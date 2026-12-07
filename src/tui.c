@@ -12,29 +12,17 @@ typedef struct {
 typedef struct {
     const char *name;
     Rgb bg;
-    Rgb primary;     // wordmark, underline, active search border 
-    Rgb secondary;   // progress bar track, selected card accent 
-    Rgb soft_fg;     // blush/rose highlight text 
-    Rgb text;        // crisp primary text 
-    Rgb muted;       // secondary labels & hints 
-    Rgb border;      // outer rounded box border
-    Rgb thumb;       // seekbar bead / indicator 
+    Rgb primary;
+    Rgb secondary;
+    Rgb soft_fg;
+    Rgb text;
+    Rgb muted;
+    Rgb border;
+    Rgb thumb;
 } ThemePalette;
 
 static const ThemePalette PALETTES[2] = {
-    // 0: midnight Rose (#0F1021 / #D01257 / #FB90B7 / #FFCEE4) 
-    {
-        .name      = "Midnight Rose",
-        .bg        = {0x0F, 0x10, 0x21},
-        .primary   = {0xFB, 0x90, 0xB7},
-        .secondary = {0xD0, 0x12, 0x57},
-        .soft_fg   = {0xFF, 0xCE, 0xE4},
-        .text      = {0xFF, 0xF5, 0xFA},
-        .muted     = {0x9A, 0x8C, 0x9E},
-        .border    = {0x4A, 0x44, 0x58},
-        .thumb     = {0xFF, 0xCE, 0xE4}
-    },
-    // theme_1: obsidian Neon Rose (#000000 / #CF0F47 / #FF0B55 / #FFDEDE) 
+    // 0: obsidian neon rose (#000000 / #CF0F47 / #FF0B55 / #FFDEDE)
     {
         .name      = "Obsidian Neon Rose",
         .bg        = {0x00, 0x00, 0x00},
@@ -45,11 +33,23 @@ static const ThemePalette PALETTES[2] = {
         .muted     = {0x9E, 0x8E, 0x94},
         .border    = {0x4F, 0x42, 0x47},
         .thumb     = {0xFF, 0xDE, 0xDE}
+    },
+    // 1: midnight rose (#0F1021 / #D01257 / #FB90B7 / #FFCEE4)
+    {
+        .name      = "Midnight Rose",
+        .bg        = {0x0F, 0x10, 0x21},
+        .primary   = {0xFB, 0x90, 0xB7},
+        .secondary = {0xD0, 0x12, 0x57},
+        .soft_fg   = {0xFF, 0xCE, 0xE4},
+        .text      = {0xFF, 0xF5, 0xFA},
+        .muted     = {0x9A, 0x8C, 0x9E},
+        .border    = {0x4A, 0x44, 0x58},
+        .thumb     = {0xFF, 0xCE, 0xE4}
     }
 };
 
 typedef struct {
-    char glyph[8]; //  single UTF-8 character + NUL 
+    char glyph[8];
     Rgb fg;
     Rgb bg;
     bool bold;
@@ -153,7 +153,6 @@ static void put_glyph(TuiRenderer *r, int x, int y, const char *utf8_glyph,
     c->dim = dim;
 }
 
-// iterate UTF-8 codepoints and place each single character cell 
 static int put_utf8_str(TuiRenderer *r, int x, int y, const char *s,
                         Rgb fg, Rgb bg, bool bold, bool dim, int max_cells) {
     if (!s) return 0;
@@ -217,35 +216,51 @@ static void draw_rounded_box(TuiRenderer *r, int x, int y, int w, int h,
     }
 }
 
-// Draws the signature "naghme" header + pink underline matching the user's sketch 
+// draws the naghme header using your exact original 3-row block banner or an equal-sized 3-row 𝓝𝓪𝓰𝓱𝓶𝓮 banner
 static int draw_naghme_header(TuiRenderer *r, const ThemePalette *pal,
+                              NaghmeFontId font_id,
                               int frame_x, int frame_w, int top_y) {
-    // Stylized wide banner for wide terminals; crisp bold wordmark for compact ones 
-    static const char *banner_wide[3] = {
+    // original 3-row block banner (21 cells wide, 3 rows tall)
+    static const char *banner_original[3] = {
         "  ┌┐  ┌─┐┌─┐┬ ┬┌┬┐┌─┐",
         "  │││ ├─┤│ ┬├─┤│││├┤ ",
         "  ┘└┘ ┴ ┴└─┘┴ ┴┴ ┴└─┘"
     };
 
+    // calligraphic 𝓝𝓪𝓰𝓱𝓶𝓮 banner matched to the same 21-cell width and 3-row height
+    static const char *banner_marshall[3] = {
+        "  ╭─────────────────╮",
+        "  │     𝓝𝓪𝓰𝓱𝓶𝓮    │",
+        "  ╰─────═════───────╯"
+    };
+
+    const char *const *banner = (font_id == FONT_MARSHALL_SCRIPT)
+                               ? banner_marshall
+                               : banner_original;
+
     bool use_wide = (frame_w >= 54);
-    int title_w = use_wide ? utf8_cell_len(banner_wide[0]) : 6;
+    int title_w = use_wide ? utf8_cell_len(banner[0]) : 6;
     int center_x = frame_x + (frame_w - title_w) / 2;
     if (center_x < frame_x + 2) center_x = frame_x + 2;
 
     int cur_y = top_y;
     if (use_wide) {
         for (int i = 0; i < 3; ++i) {
-            put_utf8_str(r, center_x, cur_y + i, banner_wide[i],
+            put_utf8_str(r, center_x, cur_y + i, banner[i],
                          pal->primary, pal->bg, true, false, frame_w - 4);
         }
         cur_y += 3;
     } else {
-        put_utf8_str(r, center_x, cur_y, "naghme",
+        // compact fallback for narrow terminals
+        const char *compact_label = (font_id == FONT_MARSHALL_SCRIPT)
+                                    ? "𝓝𝓪𝓰𝓱𝓶𝓮"
+                                    : "naghme";
+        put_utf8_str(r, center_x, cur_y, compact_label,
                      pal->primary, pal->bg, true, false, frame_w - 4);
         cur_y += 1;
     }
 
-    // accent underline beneath wordmark 
+    // accent underline beneath wordmark
     int line_len = title_w + 4;
     if (line_len > frame_w - 8) line_len = frame_w - 8;
     if (line_len < 8) line_len = 8;
@@ -255,7 +270,7 @@ static int draw_naghme_header(TuiRenderer *r, const ThemePalette *pal,
     }
     cur_y += 1;
 
-    // top-right shortcut legend ("Search - s", "Prefrences - p", "author's music - a") 
+    // top-right shortcut legend ("Search - s", "Prefrences - p", "author's music - a")
     if (frame_w >= 68) {
         int menu_x = frame_x + frame_w - 24;
         int menu_y = top_y;
@@ -270,7 +285,6 @@ static int draw_naghme_header(TuiRenderer *r, const ThemePalette *pal,
     return cur_y;
 }
 
-// draws the bottom player block: Song title, Artist's name, and Orchid progress slider 
 static void draw_player_bar(TuiRenderer *r, const ThemePalette *pal,
                             const NaghmeNowPlaying *np,
                             int frame_x, int frame_w, int bottom_y) {
@@ -293,7 +307,6 @@ static void draw_player_bar(TuiRenderer *r, const ThemePalette *pal,
     put_utf8_str(r, block_x, artist_y, artist,
                  pal->muted, pal->bg, false, false, bar_w);
 
-    // optional source badge & time on the right side of the artist line 
     if (np && np->source_tag[0] && bar_w >= 28) {
         char meta[64];
         int e_m = np->elapsed_sec / 60, e_s = np->elapsed_sec % 60;
@@ -312,7 +325,6 @@ static void draw_player_bar(TuiRenderer *r, const ThemePalette *pal,
         }
     }
 
-    // progress bar track in secondary accent + thumb bead 
     float p = np ? np->progress : 0.0f;
     if (p < 0.0f) p = 0.0f;
     if (p > 1.0f) p = 1.0f;
@@ -335,7 +347,6 @@ static void draw_player_bar(TuiRenderer *r, const ThemePalette *pal,
     }
 }
 
-// renders album cover in the negative space ONLY when available and enabled 
 static void draw_center_album_art(TuiRenderer *r, const ThemePalette *pal,
                                    const NaghmeAlbumArt *art,
                                    int frame_x, int frame_w,
@@ -364,7 +375,6 @@ static void draw_center_album_art(TuiRenderer *r, const ThemePalette *pal,
     }
 }
 
-// renders Screen 2: Search input ("Q SongName") + stacked suggestion cards 
 static void draw_search_view(TuiRenderer *r, const ThemePalette *pal,
                              const NaghmeUiState *state,
                              int frame_x, int frame_w, int start_y, int frame_bottom) {
@@ -376,7 +386,6 @@ static void draw_search_view(TuiRenderer *r, const ThemePalette *pal,
 
     if (input_y + 4 >= frame_bottom) return;
 
-    // rose-accented search input box 
     draw_rounded_box(r, box_x, input_y, box_w, 3, pal->primary, pal->bg, true);
     put_utf8_str(r, box_x + 2, input_y + 1, "⌕", pal->primary, pal->bg, true, false, 1);
 
@@ -386,13 +395,11 @@ static void draw_search_view(TuiRenderer *r, const ThemePalette *pal,
                                is_placeholder ? pal->muted : pal->text,
                                pal->bg, !is_placeholder, is_placeholder, box_w - 6);
 
-    // subtle cursor indicator 
     if (box_x + 4 + q_drawn < box_x + box_w - 1) {
         put_utf8_str(r, box_x + 4 + q_drawn, input_y + 1, "▏",
                      pal->primary, pal->bg, true, false, 1);
     }
 
-    // stacked suggestion cards ("Suggestion-1", "Suggestion-2", "Suggestion-3") 
     int list_y = input_y + 3;
     int max_rows_avail = frame_bottom - list_y - 2;
     int visible_count = state->suggestion_count;
@@ -410,7 +417,6 @@ static void draw_search_view(TuiRenderer *r, const ThemePalette *pal,
         Rgb card_border = selected ? pal->primary : pal->border;
         Rgb card_fg = selected ? pal->text : pal->soft_fg;
 
-        // Top/left/right card frame 
         put_glyph(r, box_x, cy, selected ? "╭" : "├", card_border, pal->bg, selected, false);
         put_glyph(r, box_x + box_w - 1, cy, selected ? "╮" : "┤", card_border, pal->bg, selected, false);
         for (int col = box_x + 1; col < box_x + box_w - 1; ++col) {
@@ -452,24 +458,28 @@ static void draw_preferences_view(TuiRenderer *r, const ThemePalette *pal,
     int box_x = frame_x + (frame_w - box_w) / 2;
     int y = start_y + 1;
 
-    draw_rounded_box(r, box_x, y, box_w, 8, pal->primary, pal->bg, false);
+    draw_rounded_box(r, box_x, y, box_w, 9, pal->primary, pal->bg, false);
     put_utf8_str(r, box_x + 2, y + 1, "Preferences  [Esc: back | Enter/Space: toggle]",
                  pal->soft_fg, pal->bg, true, false, box_w - 4);
 
-    const char *theme_name = (state->theme == THEME_MIDNIGHT_ROSE)
-                           ? "Midnight Rose (#0F1021)"
-                           : "Obsidian Neon Rose (#000000)";
+    const char *theme_name = (state->theme == THEME_OBSIDIAN_NEON_ROSE)
+                           ? "Obsidian Neon Rose (#000000)"
+                           : "Midnight Rose (#0F1021)";
+    const char *font_name = (state->header_font == FONT_MARSHALL_SCRIPT)
+                          ? "Calligraphic 𝓝𝓪𝓰𝓱𝓶𝓮"
+                          : "Original Block";
     const char *art_pref = state->show_art_when_available ? "On (when available)" : "Off (minimal space)";
     const char *fb_pref = (state->fallback_order == 0)
                         ? "Local -> YouTube -> Archive"
                         : "Local -> Archive";
 
-    char rows[3][128];
+    char rows[4][128];
     snprintf(rows[0], sizeof(rows[0]), "Color Palette : %s", theme_name);
-    snprintf(rows[1], sizeof(rows[1]), "Album Art     : %s", art_pref);
-    snprintf(rows[2], sizeof(rows[2]), "Source Order  : %s", fb_pref);
+    snprintf(rows[1], sizeof(rows[1]), "Title Font    : %s", font_name);
+    snprintf(rows[2], sizeof(rows[2]), "Album Art     : %s", art_pref);
+    snprintf(rows[3], sizeof(rows[3]), "Source Order  : %s", fb_pref);
 
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 4; ++i) {
         bool sel = (state->pref_selected == i);
         put_utf8_str(r, box_x + 3, y + 3 + i, sel ? "▸ " : "  ",
                      pal->primary, pal->bg, true, false, 2);
@@ -494,11 +504,11 @@ static void draw_author_view(TuiRenderer *r, const ThemePalette *pal,
     put_utf8_str(r, box_x + 3, y + 4, "Ready for your custom tracks once we connect the catalog feed.",
                  pal->muted, pal->bg, false, true, box_w - 6);
 }
+
 static void flush_diff(TuiRenderer *r, Rgb bg) {
     size_t pos = 0;
     size_t cap = r->out_cap;
 
-    // move cursor home on full redraw 
     if (r->force_full && pos + 16 < cap) {
         int n = snprintf(r->out_buf + pos, cap - pos,
                        "\x1b[H\x1b[48;2;%u;%u;%um", bg.r, bg.g, bg.b);
@@ -571,12 +581,11 @@ void tui_render(TuiRenderer *r, const NaghmeUiState *state, int cols, int rows) 
     if (!r || !state) return;
     if (!ensure_buffers(r, cols, rows)) return;
 
-    int tidx = (state->theme == THEME_OBSIDIAN_NEON_ROSE) ? 1 : 0;
+    int tidx = (state->theme == THEME_MIDNIGHT_ROSE) ? 1 : 0;
     const ThemePalette *pal = &PALETTES[tidx];
 
     clear_back(r, pal->bg);
 
-    // outer rounded container framing the viewport 
     int fx = 1;
     int fy = 0;
     int fw = r->cols - 2;
@@ -584,7 +593,7 @@ void tui_render(TuiRenderer *r, const NaghmeUiState *state, int cols, int rows) 
     if (fw < 16) { fx = 0; fw = r->cols; }
     draw_rounded_box(r, fx, fy, fw, fh, pal->border, pal->bg, false);
 
-    int header_end_y = draw_naghme_header(r, pal, fx, fw, fy + 2);
+    int header_end_y = draw_naghme_header(r, pal, state->header_font, fx, fw, fy + 2);
     int player_bottom_y = fy + fh - 3;
 
     if (state->view == VIEW_SEARCH) {
@@ -594,7 +603,6 @@ void tui_render(TuiRenderer *r, const NaghmeUiState *state, int cols, int rows) 
     } else if (state->view == VIEW_AUTHOR) {
         draw_author_view(r, pal, fx, fw, header_end_y);
     } else {
-        /* Main view: negative space in center, with optional album cover if available */
         if (state->show_art_when_available && state->album_art.has_art) {
             draw_center_album_art(r, pal, &state->album_art, fx, fw,
                                   header_end_y + 1, player_bottom_y - 4);
