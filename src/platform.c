@@ -6,6 +6,7 @@
 
 #if defined(_WIN32)             //if os = windows
     #define WIN32_LEAN_AND_MEAN
+    
     #include <windows.h>
     #include <io.h>
     #include <direct.h>
@@ -127,6 +128,14 @@
         DWORD written = 0;
         WriteFile(g_h_out, buf, (DWORD)len, &written, NULL);
     }
+
+    // compatibility shim for legacy 32-bit MinGW.org 
+    #if defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR)
+    static inline ULONGLONG compat_GetTickCount64(void) {
+    return (ULONGLONG)GetTickCount();
+    }
+    #define GetTickCount64 compat_GetTickCount64
+    #endif
 
     uint64_t plat_now_ms(void) {
         return (uint64_t)GetTickCount64();
