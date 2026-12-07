@@ -13,7 +13,12 @@ if %errorlevel%==0 (
 where gcc >nul 2>nul
 if %errorlevel%==0 (
     echo [naghme] Building with GCC...
-    gcc -std=c11 -O2 -Wall -Wextra src\main.c src\platform.c src\tui.c -o build\naghme.exe
+    gcc -std=gnu11 -O2 -Wall -Wextra ^
+        -D_WIN32_WINNT=0x0A00 ^
+        -DWINVER=0x0A00 ^
+        -DENABLE_VIRTUAL_TERMINAL_PROCESSING=0x0004 ^
+        -DDISABLE_NEWLINE_AUTO_RETURN=0x0008 ^
+        src\main.c src\platform.c src\tui.c -o build\naghme.exe
     goto :done
 )
 
