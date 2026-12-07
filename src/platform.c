@@ -1,11 +1,14 @@
+#include "platform.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
 #if defined(_WIN32)
     #define WIN32_LEAN_AND_MEAN
     #include <windows.h>
     #include <io.h>
     #include <direct.h>
-    #include <stdio.h>
-    #include <stdlib.h>
-    #include <string.h>
 
     // fallback console mode flags for older mingw headers
     #ifndef ENABLE_VIRTUAL_TERMINAL_PROCESSING
@@ -31,7 +34,7 @@
     static UINT g_orig_cp = 0;
     static bool g_term_initialized = false;
 
-    // monotonic 64-bit ms clock built from GetTickCount() for maximum older/newer mingw compatibility
+    // monotonic 64-bit ms clock built from GetTickCount() for older/newer mingw compatibility
     static uint64_t g_ms_high = 0;
     static DWORD g_ms_last_low = 0;
     static bool g_ms_inited = false;
@@ -203,3 +206,236 @@
         out_buf[total] = '\0';
         return _pclose(fp);
     }
+
+#else // posix (linux / macos / bsd)
+    #define _POSIX_C_SOURCE 200809L
+    #include <errno.h>
+    #include <signal.h>
+    #include <sys/ioctl.h>
+    #include <sys/select.h>
+    #include <sys/stat.h>
+    #include <termios.h>
+    #include <time.h>
+    #include <unistd.h>
+
+    static struct termios g_orig_termios;
+    static bool g_term_initialized = false;
+    static volatile sig_atomic_t g_resized = 0;
+
+    static void handle_sigwinch(int sig) {
+        (void)sig;
+        g_resized = 1;
+    }
+
+    bool plat_term_init(void) {
+        if (g_term_initialized) return true;
+        if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) return false;
+
+        if (tcgetattr(STDIN_FILENO, &g_orig_termios) == -1) return false;
+
+        struct termios raw = g_orig_termios;
+        raw.c_iflag &= ~(unsigned)(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
+        raw.c_oflag &= ~(unsigned)(OPOST);
+        raw.c_cflag |= (unsigned)(CS8);
+        raw.c_lflag &= ~(unsigned)(ECHO | ICANON | IEXTEN | ISIG);
+        raw.c_cc[VMIN] = 0;
+        raw.c_cc[VTIME] = 0;
+
+        if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw) == -1) return false;
+
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = handle_sigwinch;
+        sigaction(SIGWINCH, &sa, NULL);
+
+        const char *enter_alt = "\x1b[?1049h\x1b[?25l";
+        plat_write_stdout(enter_alt, strlen(enter_alt));
+
+        g_term_initialized = true;
+        return true;
+    }
+
+    void plat_term_shutdown(void) {
+        if (!g_term_initialized) return;
+
+        const char *leave_alt = "\x1b[0m\x1b[?25h\x1b[?1049l";
+        plat_write_stdout(leave_alt, strlen(leave_alt));
+
+        tcsetattr(STDIN_FILENO, TCSAFLUSH, &g_orig_termios);
+        g_term_initialized = false;
+    }
+
+    void plat_term_get_size(int *out_cols, int *out_rows) {
+        struct winsize ws;
+        if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 && ws.ws_row > 0) {
+            *out_cols = (int)ws.ws_col;
+            *out_rows = (int)ws.ws_row;
+        } else {
+            *out_cols = 80;
+            *out_rows = 24;
+        }
+        if (*out_cols < 20) *out_cols = 20;
+        if (*out_rows < 10) *out_rows = 10;
+    }
+
+    bool plat_term_poll_key(KeyEvent *out_event, int timeout_ms) {
+        if (!out_event) return false;
+        out_event->code = KEY_NONE;
+        out_event->ch = 0;
+
+        if (g_resized) {
+            g_resized = 0;
+            out_event->code = KEY_RESIZE;
+            return true;
+        }
+
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(STDIN_FILENO, &rfds);
+
+        struct timeval tv;
+        struct timeval *tv_ptr = NULL;
+        if (timeout_ms >= 0) {
+            tv.tv_sec = timeout_ms / 1000;
+            tv.tv_usec = (timeout_ms % 1000) * 1000;
+            tv_ptr = &tv;
+        }
+
+        int ready = select(STDIN_FILENO + 1, &rfds, NULL, NULL, tv_ptr);
+        if (g_resized) {
+            g_resized = 0;
+            out_event->code = KEY_RESIZE;
+            return true;
+        }
+        if (ready <= 0) return false;
+
+        unsigned char c = 0;
+        if (read(STDIN_FILENO, &c, 1) != 1) return false;
+
+        if (c == '\r' || c == '\n') { out_event->code = KEY_ENTER; return true; }
+        if (c == '\t') { out_event->code = KEY_TAB; return true; }
+        if (c == 127 || c == 8) { out_event->code = KEY_BACKSPACE; return true; }
+
+        if (c == 27) {
+            fd_set esc_fds;
+            FD_ZERO(&esc_fds);
+            FD_SET(STDIN_FILENO, &esc_fds);
+            struct timeval esc_tv = {0, 15000};
+            if (select(STDIN_FILENO + 1, &esc_fds, NULL, NULL, &esc_tv) <= 0) {
+                out_event->code = KEY_ESC;
+                return true;
+            }
+            unsigned char seq[3] = {0};
+            if (read(STDIN_FILENO, &seq[0], 1) != 1) {
+                out_event->code = KEY_ESC;
+                return true;
+            }
+            if (seq[0] == '[') {
+                if (read(STDIN_FILENO, &seq[1], 1) != 1) {
+                    out_event->code = KEY_ESC;
+                    return true;
+                }
+                switch (seq[1]) {
+                    case 'A': out_event->code = KEY_UP; return true;
+                    case 'B': out_event->code = KEY_DOWN; return true;
+                    case 'C': out_event->code = KEY_RIGHT; return true;
+                    case 'D': out_event->code = KEY_LEFT; return true;
+                    case 'H': out_event->code = KEY_HOME; return true;
+                    case 'F': out_event->code = KEY_END; return true;
+                    case '3':
+                        if (read(STDIN_FILENO, &seq[2], 1) == 1 && seq[2] == '~') {
+                            out_event->code = KEY_DELETE;
+                            return true;
+                        }
+                        break;
+                    default:
+                        break;
+                }
+            }
+            out_event->code = KEY_ESC;
+            return true;
+        }
+
+        uint32_t cp = c;
+        int extra = 0;
+        if ((c & 0xE0) == 0xC0) { cp = c & 0x1F; extra = 1; }
+        else if ((c & 0xF0) == 0xE0) { cp = c & 0x0F; extra = 2; }
+        else if ((c & 0xF8) == 0xF0) { cp = c & 0x07; extra = 3; }
+
+        for (int i = 0; i < extra; ++i) {
+            unsigned char cont = 0;
+            if (read(STDIN_FILENO, &cont, 1) == 1 && (cont & 0xC0) == 0x80) {
+                cp = (cp << 6) | (cont & 0x3F);
+            }
+        }
+
+        if (cp >= 32) {
+            out_event->code = KEY_CHAR;
+            out_event->ch = cp;
+            return true;
+        }
+        return false;
+    }
+
+    void plat_write_stdout(const char *buf, size_t len) {
+        size_t off = 0;
+        while (off < len) {
+            ssize_t w = write(STDOUT_FILENO, buf + off, len - off);
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            off += (size_t)w;
+        }
+    }
+
+    uint64_t plat_now_ms(void) {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000ULL);
+    }
+
+    void plat_sleep_ms(int ms) {
+        if (ms <= 0) return;
+        struct timespec ts;
+        ts.tv_sec = ms / 1000;
+        ts.tv_nsec = (ms % 1000) * 1000000L;
+        nanosleep(&ts, NULL);
+    }
+
+    bool plat_dir_exists(const char *path) {
+        struct stat st;
+        return (stat(path, &st) == 0 && S_ISDIR(st.st_mode));
+    }
+
+    void plat_get_default_music_dir(char *out_buf, size_t buf_size) {
+        const char *home = getenv("HOME");
+        if (home && home[0]) {
+            snprintf(out_buf, buf_size, "%s/Music", home);
+        } else {
+            snprintf(out_buf, buf_size, ".");
+        }
+    }
+
+    bool plat_command_exists(const char *cmd_name) {
+        char query[256];
+        snprintf(query, sizeof(query), "command -v %s >/dev/null 2>&1", cmd_name);
+        return system(query) == 0;
+    }
+
+    int plat_run_capture(const char *cmd, char *out_buf, size_t out_cap) {
+        if (!out_buf || out_cap == 0) return -1;
+        out_buf[0] = '\0';
+        FILE *fp = popen(cmd, "r");
+        if (!fp) return -1;
+
+        size_t total = 0;
+        while (total + 1 < out_cap) {
+            size_t n = fread(out_buf + total, 1, out_cap - 1 - total, fp);
+            if (n == 0) break;
+            total += n;
+        }
+        out_buf[total] = '\0';
+        return pclose(fp);
+    }
+#endif

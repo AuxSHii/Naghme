@@ -8,8 +8,26 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(_WIN32)
+    #define WIN32_LEAN_AND_MEAN
+    #include <windows.h>
+#else
+    #include <pthread.h>
+#endif
+
 // simple default switch: THEME_OBSIDIAN_NEON_ROSE or THEME_MIDNIGHT_ROSE
 #define DEFAULT_THEME THEME_OBSIDIAN_NEON_ROSE
+
+#define SEARCH_DEBOUNCE_MS 300
+
+typedef struct {
+    NaghmeLibrary *local_lib;
+    char query[NAGHME_MAX_STR];
+    int fallback_order;
+    NaghmeTrack results[NAGHME_MAX_SUGGESTIONS];
+    int result_count;
+    volatile bool done;
+} BgSearchJob;
 
 typedef struct {
     NaghmeUiState ui;
@@ -26,7 +44,70 @@ typedef struct {
     NaghmeTrack active_track;
     bool has_active_track;
     char status_note[128];
+
+    // debounce & background search state
+    bool debounce_pending;
+    uint64_t debounce_due_ms;
+    bool bg_inflight;
+    BgSearchJob bg_job;
 } NaghmeApp;
+
+#if defined(_WIN32)
+static DWORD WINAPI bg_search_worker(LPVOID param) {
+    BgSearchJob *job = (BgSearchJob *)param;
+    if (job) {
+        job->result_count = providers_collect_all_sources(
+            job->local_lib,
+            job->query,
+            job->fallback_order,
+            job->results,
+            NAGHME_MAX_SUGGESTIONS);
+        job->done = true;
+    }
+    return 0;
+}
+#else
+static void *bg_search_worker(void *param) {
+    BgSearchJob *job = (BgSearchJob *)param;
+    if (job) {
+        job->result_count = providers_collect_all_sources(
+            job->local_lib,
+            job->query,
+            job->fallback_order,
+            job->results,
+            NAGHME_MAX_SUGGESTIONS);
+        job->done = true;
+    }
+    return NULL;
+}
+#endif
+
+static void launch_bg_search(NaghmeApp *app) {
+    if (!app || app->bg_inflight || !app->ui.search_query[0]) return;
+
+    memset(&app->bg_job, 0, sizeof(app->bg_job));
+    app->bg_job.local_lib = app->local_lib;
+    snprintf(app->bg_job.query, sizeof(app->bg_job.query), "%s", app->ui.search_query);
+    app->bg_job.fallback_order = app->ui.fallback_order;
+    app->bg_job.done = false;
+    app->bg_inflight = true;
+
+#if defined(_WIN32)
+    HANDLE th = CreateThread(NULL, 0, bg_search_worker, &app->bg_job, 0, NULL);
+    if (th) {
+        CloseHandle(th);
+    } else {
+        bg_search_worker(&app->bg_job);
+    }
+#else
+    pthread_t th;
+    if (pthread_create(&th, NULL, bg_search_worker, &app->bg_job) == 0) {
+        pthread_detach(th);
+    } else {
+        bg_search_worker(&app->bg_job);
+    }
+#endif
+}
 
 static const char *source_badge_str(TrackSourceType src) {
     switch (src) {
@@ -56,16 +137,49 @@ static void sync_suggestions_to_ui(NaghmeApp *app) {
     }
 }
 
-static void run_search(NaghmeApp *app) {
+// 0ms local + author suggestions on every keystroke; schedules background all-source fetch
+static void on_query_edited(NaghmeApp *app) {
     if (!app) return;
-    app->search_track_count = providers_search(
+
+    app->search_track_count = providers_collect_instant(
         app->local_lib,
         app->ui.search_query,
-        app->ui.fallback_order,
         app->search_tracks,
         NAGHME_MAX_SUGGESTIONS);
     app->ui.selected_suggestion = 0;
     sync_suggestions_to_ui(app);
+
+    if (app->ui.search_query[0]) {
+        app->debounce_pending = true;
+        app->debounce_due_ms = plat_now_ms() + SEARCH_DEBOUNCE_MS;
+    } else {
+        app->debounce_pending = false;
+    }
+}
+
+static void poll_background_search(NaghmeApp *app) {
+    if (!app) return;
+
+    if (app->debounce_pending && plat_now_ms() >= app->debounce_due_ms) {
+        app->debounce_pending = false;
+        launch_bg_search(app);
+    }
+
+    if (app->bg_inflight && app->bg_job.done) {
+        app->bg_inflight = false;
+
+        // only apply results if the query still matches what the user is looking at
+        if (strcmp(app->bg_job.query, app->ui.search_query) == 0 &&
+            app->bg_job.result_count > 0) {
+            int n = app->bg_job.result_count;
+            if (n > NAGHME_MAX_SUGGESTIONS) n = NAGHME_MAX_SUGGESTIONS;
+            for (int i = 0; i < n; ++i) {
+                app->search_tracks[i] = app->bg_job.results[i];
+            }
+            app->search_track_count = n;
+            sync_suggestions_to_ui(app);
+        }
+    }
 }
 
 static bool start_track(NaghmeApp *app, const NaghmeTrack *track) {
@@ -89,19 +203,18 @@ static bool start_track(NaghmeApp *app, const NaghmeTrack *track) {
         return true;
     }
 
-    // show selection in ui even if no playable stream/file is attached yet (such as starter author demos)
     app->active_track = *track;
     app->has_active_track = true;
     snprintf(app->ui.now_playing.title, NAGHME_MAX_STR, "%s", track->title);
     snprintf(app->ui.now_playing.artist, NAGHME_MAX_STR, "%s", track->artist);
     snprintf(app->ui.now_playing.source_tag, sizeof(app->ui.now_playing.source_tag),
-             track->locator[0] ? "UNPLAYABLE" : "SOON");
+             track->locator[0] ? "NO AUDIO" : "SOON");
     app->ui.now_playing.is_playing = false;
     app->ui.now_playing.progress = 0.0f;
     app->ui.now_playing.elapsed_sec = 0;
     app->ui.now_playing.duration_sec = 0;
     snprintf(app->status_note, sizeof(app->status_note),
-             track->locator[0] ? "could not open audio stream" : "awaiting hosted track url");
+             track->locator[0] ? "stream unavailable" : "awaiting hosted track url");
     return false;
 }
 
@@ -121,7 +234,7 @@ static void toggle_preference_row(NaghmeApp *app, TuiRenderer *renderer, int row
     } else if (row == 2) {
         // row 2: source fallback order only
         app->ui.fallback_order = (app->ui.fallback_order == 0) ? 1 : 0;
-        run_search(app);
+        on_query_edited(app);
     }
 }
 
@@ -137,7 +250,6 @@ static void sync_audio_progress(NaghmeApp *app) {
             app->ui.now_playing.duration_sec = dur;
         }
 
-        // auto-advance to next local/search track when finished
         if (audio_finished_track(app->audio) && app->search_track_count > 0) {
             int next_idx = (app->ui.selected_suggestion + 1) % app->search_track_count;
             app->ui.selected_suggestion = next_idx;
@@ -185,13 +297,15 @@ int main(int argc, char **argv) {
         scanned = lib_scan_directory(app.local_lib, music_dir);
     }
 
-    run_search(&app);
+    app.search_track_count = providers_collect_instant(
+        app.local_lib, "", app.search_tracks, NAGHME_MAX_SUGGESTIONS);
+    sync_suggestions_to_ui(&app);
 
     if (scanned > 0 && app.local_lib->count > 0) {
         start_track(&app, &app.local_lib->tracks[0]);
         audio_set_paused(app.audio, true);
         app.ui.now_playing.is_playing = false;
-        snprintf(app.status_note, sizeof(app->status_note), "scanned %d local tracks", scanned);
+        snprintf(app.status_note, sizeof(app.status_note), "scanned %d local tracks", scanned);
     } else {
         snprintf(app.ui.now_playing.title, NAGHME_MAX_STR, "Song title");
         snprintf(app.ui.now_playing.artist, NAGHME_MAX_STR, "Artists name");
@@ -209,7 +323,7 @@ int main(int argc, char **argv) {
     bool running = true;
     while (running) {
         KeyEvent ev;
-        bool got_key = plat_term_poll_key(&ev, 100);
+        bool got_key = plat_term_poll_key(&ev, 50);
 
         if (got_key) {
             if (ev.code == KEY_RESIZE) {
@@ -217,6 +331,7 @@ int main(int argc, char **argv) {
                 tui_invalidate(renderer);
             } else if (app.ui.view == VIEW_SEARCH) {
                 if (ev.code == KEY_ESC) {
+                    app.debounce_pending = false;
                     app.ui.view = VIEW_MAIN;
                     tui_invalidate(renderer);
                 } else if (ev.code == KEY_UP) {
@@ -230,20 +345,21 @@ int main(int argc, char **argv) {
                         app.ui.selected_suggestion < app.search_track_count) {
                         start_track(&app, &app.search_tracks[app.ui.selected_suggestion]);
                     }
+                    app.debounce_pending = false;
                     app.ui.view = VIEW_MAIN;
                     tui_invalidate(renderer);
                 } else if (ev.code == KEY_BACKSPACE) {
                     size_t len = strlen(app.ui.search_query);
                     if (len > 0) {
                         app.ui.search_query[len - 1] = '\0';
-                        run_search(&app);
+                        on_query_edited(&app);
                     }
                 } else if (ev.code == KEY_CHAR && ev.ch < 128) {
                     size_t len = strlen(app.ui.search_query);
                     if (len + 1 < NAGHME_MAX_STR) {
                         app.ui.search_query[len] = (char)ev.ch;
                         app.ui.search_query[len + 1] = '\0';
-                        run_search(&app);
+                        on_query_edited(&app);
                     }
                 }
             } else if (app.ui.view == VIEW_PREFERENCES) {
@@ -283,6 +399,11 @@ int main(int argc, char **argv) {
                     if (ev.ch == 'q') {
                         running = false;
                     } else if (ev.ch == 's') {
+                        app.search_track_count = providers_collect_instant(
+                            app.local_lib, app.ui.search_query,
+                            app.search_tracks, NAGHME_MAX_SUGGESTIONS);
+                        app.ui.selected_suggestion = 0;
+                        sync_suggestions_to_ui(&app);
                         app.ui.view = VIEW_SEARCH;
                         tui_invalidate(renderer);
                     } else if (ev.ch == 'p') {
@@ -324,6 +445,7 @@ int main(int argc, char **argv) {
             }
         }
 
+        poll_background_search(&app);
         sync_audio_progress(&app);
         tui_render(renderer, &app.ui, cols, rows);
     }

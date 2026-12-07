@@ -20,11 +20,6 @@ typedef enum {
 } NaghmeThemeId;
 
 typedef enum {
-    FONT_ORIGINAL_SCRIPT = 0,     // original 3-row block banner
-    FONT_MARSHALL_SCRIPT = 1      // calligraphic 𝓝𝓪𝓰𝓱𝓶𝓮 banner at matching height
-} NaghmeFontId;
-
-typedef enum {
     VIEW_MAIN = 0,
     VIEW_SEARCH,
     VIEW_PREFERENCES,
@@ -56,7 +51,6 @@ typedef struct {
 
 typedef struct {
     NaghmeThemeId theme;
-    NaghmeFontId header_font;
     NaghmeView view;
     NaghmeNowPlaying now_playing;
     NaghmeAlbumArt album_art;
@@ -67,7 +61,7 @@ typedef struct {
     int suggestion_count;
     int selected_suggestion;
 
-    // preferences view state
+    // preferences view state (3 items: palette, album art, source order)
     int pref_selected;
     bool show_art_when_available;
     int fallback_order;
@@ -84,4 +78,4 @@ void tui_render(TuiRenderer *r, const NaghmeUiState *state, int cols, int rows);
 }
 #endif
 
-#endif // NAGHME_TUI_H
+#endif
