@@ -4,6 +4,10 @@
 #include <stdio.h>
 #include <string.h>
 
+// simple default switches: change these two lines to pick your startup defaults
+#define DEFAULT_THEME THEME_OBSIDIAN_NEON_ROSE
+#define DEFAULT_FONT  FONT_ORIGINAL_SCRIPT
+
 static void populate_sample_suggestions(NaghmeUiState *ui, const char *q) {
     if (!q || !q[0]) {
         snprintf(ui->suggestions[0].title, NAGHME_MAX_STR, "Suggestion-1");
@@ -21,9 +25,34 @@ static void populate_sample_suggestions(NaghmeUiState *ui, const char *q) {
     }
 }
 
+static void toggle_preference_row(NaghmeUiState *ui, TuiRenderer *renderer, int row) {
+    if (!ui) return;
+
+    if (row == 0) {
+        // row 0: color palette only
+        ui->theme = (ui->theme == THEME_OBSIDIAN_NEON_ROSE)
+                     ? THEME_MIDNIGHT_ROSE
+                     : THEME_OBSIDIAN_NEON_ROSE;
+        if (renderer) tui_invalidate(renderer);
+    } else if (row == 1) {
+        // row 1: title font only
+        ui->header_font = (ui->header_font == FONT_ORIGINAL_SCRIPT)
+                            ? FONT_MARSHALL_SCRIPT
+                            : FONT_ORIGINAL_SCRIPT;
+        if (renderer) tui_invalidate(renderer);
+    } else if (row == 2) {
+        // row 2: album art visibility only
+        ui->show_art_when_available = !ui->show_art_when_available;
+        if (renderer) tui_invalidate(renderer);
+    } else if (row == 3) {
+        // row 3: source fallback order only
+        ui->fallback_order = (ui->fallback_order == 0) ? 1 : 0;
+    }
+}
+
 int main(void) {
     if (!plat_term_init()) {
-        fprintf(stderr, "Failed to initialize terminal.\n");
+        fprintf(stderr, "failed to initialize terminal.\n");
         return 1;
     }
 
@@ -35,8 +64,13 @@ int main(void) {
 
     NaghmeUiState ui;
     memset(&ui, 0, sizeof(ui));
-    ui.theme = THEME_MIDNIGHT_ROSE;
+
+    // obsidian neon rose is the default palette
+    ui.theme = DEFAULT_THEME;
+    ui.header_font = DEFAULT_FONT;
+
     ui.view = VIEW_MAIN;
+    ui.pref_selected = 0;
     ui.show_art_when_available = true;
     ui.fallback_order = 0;
 
@@ -51,6 +85,7 @@ int main(void) {
 
     int cols = 80, rows = 24;
     plat_term_get_size(&cols, &rows);
+    tui_invalidate(renderer);
     tui_render(renderer, &ui, cols, rows);
 
     bool running = true;
@@ -67,6 +102,7 @@ int main(void) {
             if (ui.view == VIEW_SEARCH) {
                 if (ev.code == KEY_ESC) {
                     ui.view = VIEW_MAIN;
+                    tui_invalidate(renderer);
                 } else if (ev.code == KEY_UP) {
                     if (ui.selected_suggestion > 0) ui.selected_suggestion--;
                 } else if (ev.code == KEY_DOWN) {
@@ -78,6 +114,7 @@ int main(void) {
                     snprintf(ui.now_playing.source_tag, sizeof(ui.now_playing.source_tag), "SEARCH");
                     ui.now_playing.is_playing = true;
                     ui.view = VIEW_MAIN;
+                    tui_invalidate(renderer);
                 } else if (ev.code == KEY_BACKSPACE) {
                     size_t len = strlen(ui.search_query);
                     if (len > 0) {
@@ -95,40 +132,40 @@ int main(void) {
             } else if (ui.view == VIEW_PREFERENCES) {
                 if (ev.code == KEY_ESC) {
                     ui.view = VIEW_MAIN;
+                    tui_invalidate(renderer);
                 } else if (ev.code == KEY_UP || (ev.code == KEY_CHAR && ev.ch == 'k')) {
                     if (ui.pref_selected > 0) ui.pref_selected--;
                 } else if (ev.code == KEY_DOWN || (ev.code == KEY_CHAR && ev.ch == 'j')) {
-                    if (ui.pref_selected < 2) ui.pref_selected++;
+                    if (ui.pref_selected < 3) ui.pref_selected++;
                 } else if (ev.code == KEY_ENTER || (ev.code == KEY_CHAR && ev.ch == ' ')) {
-                    if (ui.pref_selected == 0) {
-                        ui.theme = (ui.theme == THEME_MIDNIGHT_ROSE)
-                                   ? THEME_OBSIDIAN_NEON_ROSE
-                                   : THEME_MIDNIGHT_ROSE;
-                    } else if (ui.pref_selected == 1) {
-                        ui.show_art_when_available = !ui.show_art_when_available;
-                    } else if (ui.pref_selected == 2) {
-                        ui.fallback_order = (ui.fallback_order == 0) ? 1 : 0;
-                    }
+                    toggle_preference_row(&ui, renderer, ui.pref_selected);
+                } else if (ev.code == KEY_CHAR && ev.ch >= '1' && ev.ch <= '4') {
+                    int idx = (int)(ev.ch - '1');
+                    ui.pref_selected = idx;
+                    toggle_preference_row(&ui, renderer, idx);
                 }
             } else if (ui.view == VIEW_AUTHOR) {
                 if (ev.code == KEY_ESC || (ev.code == KEY_CHAR && ev.ch == 'a')) {
                     ui.view = VIEW_MAIN;
+                    tui_invalidate(renderer);
                 }
             } else {
-                /* VIEW_MAIN */
+                // main view keybindings
                 if (ev.code == KEY_CHAR) {
                     if (ev.ch == 'q') {
                         running = false;
                     } else if (ev.ch == 's') {
                         ui.view = VIEW_SEARCH;
+                        tui_invalidate(renderer);
                     } else if (ev.ch == 'p') {
+                        ui.pref_selected = 0;
                         ui.view = VIEW_PREFERENCES;
+                        tui_invalidate(renderer);
                     } else if (ev.ch == 'a') {
                         ui.view = VIEW_AUTHOR;
+                        tui_invalidate(renderer);
                     } else if (ev.ch == 't') {
-                        ui.theme = (ui.theme == THEME_MIDNIGHT_ROSE)
-                                   ? THEME_OBSIDIAN_NEON_ROSE
-                                   : THEME_MIDNIGHT_ROSE;
+                        toggle_preference_row(&ui, renderer, 0);
                     } else if (ev.ch == ' ') {
                         ui.now_playing.is_playing = !ui.now_playing.is_playing;
                     }

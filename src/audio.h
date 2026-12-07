@@ -1,0 +1,41 @@
+#ifndef NAGHME_AUDIO_H
+#define NAGHME_AUDIO_H
+
+#include <stdbool.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct AudioEngine AudioEngine;
+
+AudioEngine *audio_create(void);
+void audio_destroy(AudioEngine *eng);
+
+// loads and starts playing a local audio file (.mp3, .wav, .flac)
+bool audio_play_file(AudioEngine *eng, const char *filepath);
+void audio_stop(AudioEngine *eng);
+
+// playback controls
+void audio_toggle_pause(AudioEngine *eng);
+void audio_set_paused(AudioEngine *eng, bool paused);
+bool audio_is_playing(AudioEngine *eng);
+bool audio_is_loaded(AudioEngine *eng);
+bool audio_finished_track(AudioEngine *eng);
+
+// seeking and volume (0.0 to 1.0)
+bool audio_seek_ratio(AudioEngine *eng, float ratio);
+bool audio_seek_delta_sec(AudioEngine *eng, float delta_sec);
+void audio_set_volume(AudioEngine *eng, float volume);
+float audio_get_volume(AudioEngine *eng);
+
+// timing queries for the ui progress bar
+float audio_get_progress(AudioEngine *eng);
+int audio_get_elapsed_sec(AudioEngine *eng);
+int audio_get_duration_sec(AudioEngine *eng);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif 
