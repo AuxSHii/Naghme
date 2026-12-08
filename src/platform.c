@@ -207,6 +207,57 @@
         return _pclose(fp);
     }
 
+    void plat_get_exe_dir(char *out_buf, size_t buf_size) {
+        if (!out_buf || buf_size == 0) return;
+        DWORD len = GetModuleFileNameA(NULL, out_buf, (DWORD)buf_size);
+        if (len == 0 || len >= buf_size) {
+            snprintf(out_buf, buf_size, ".");
+            return;
+        }
+        char *slash = strrchr(out_buf, '\\');
+        if (!slash) slash = strrchr(out_buf, '/');
+        if (slash) *slash = '\0';
+        else snprintf(out_buf, buf_size, ".");
+    }
+
+    static bool win_file_exists(const char *path) {
+        DWORD attr = GetFileAttributesA(path);
+        return (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY));
+    }
+
+    bool plat_resolve_tool(const char *tool_name, char *out_cmd, size_t cap) {
+        if (!tool_name || !out_cmd || cap == 0) return false;
+        char exe_dir[512];
+        plat_get_exe_dir(exe_dir, sizeof(exe_dir));
+
+        char candidate[640];
+        snprintf(candidate, sizeof(candidate), "%s\\bin\\%s.exe", exe_dir, tool_name);
+        if (win_file_exists(candidate)) {
+            snprintf(out_cmd, cap, "\"%s\"", candidate);
+            return true;
+        }
+
+        snprintf(candidate, sizeof(candidate), "%s\\%s.exe", exe_dir, tool_name);
+        if (win_file_exists(candidate)) {
+            snprintf(out_cmd, cap, "\"%s\"", candidate);
+            return true;
+        }
+
+        if (plat_command_exists(tool_name)) {
+            snprintf(out_cmd, cap, "%s", tool_name);
+            return true;
+        }
+        return false;
+    }
+
+    FILE *plat_popen_read_bin(const char *cmd) {
+        return _popen(cmd, "rb");
+    }
+
+    int plat_pclose_bin(FILE *fp) {
+        return fp ? _pclose(fp) : -1;
+    }
+
 #else // posix (linux / macos / bsd)
     #define _POSIX_C_SOURCE 200809L
     #include <errno.h>
@@ -438,4 +489,56 @@
         out_buf[total] = '\0';
         return pclose(fp);
     }
+    
+    void plat_get_exe_dir(char *out_buf, size_t buf_size) {
+        if (!out_buf || buf_size == 0) return;
+        ssize_t len = readlink("/proc/self/exe", out_buf, buf_size - 1);
+        if (len <= 0) {
+            snprintf(out_buf, buf_size, ".");
+            return;
+        }
+        out_buf[len] = '\0';
+        char *slash = strrchr(out_buf, '/');
+        if (slash) *slash = '\0';
+        else snprintf(out_buf, buf_size, ".");
+    }
+
+    static bool posix_file_exists(const char *path) {
+        struct stat st;
+        return (stat(path, &st) == 0 && S_ISREG(st.st_mode));
+    }
+
+    bool plat_resolve_tool(const char *tool_name, char *out_cmd, size_t cap) {
+        if (!tool_name || !out_cmd || cap == 0) return false;
+        char exe_dir[512];
+        plat_get_exe_dir(exe_dir, sizeof(exe_dir));
+
+        char candidate[640];
+        snprintf(candidate, sizeof(candidate), "%s/bin/%s", exe_dir, tool_name);
+        if (posix_file_exists(candidate)) {
+            snprintf(out_cmd, cap, "\"%s\"", candidate);
+            return true;
+        }
+
+        snprintf(candidate, sizeof(candidate), "%s/%s", exe_dir, tool_name);
+        if (posix_file_exists(candidate)) {
+            snprintf(out_cmd, cap, "\"%s\"", candidate);
+            return true;
+        }
+
+        if (plat_command_exists(tool_name)) {
+            snprintf(out_cmd, cap, "%s", tool_name);
+            return true;
+        }
+        return false;
+    }
+
+    FILE *plat_popen_read_bin(const char *cmd) {
+        return popen(cmd, "r");
+    }
+
+    int plat_pclose_bin(FILE *fp) {
+        return fp ? pclose(fp) : -1;
+    }
+
 #endif

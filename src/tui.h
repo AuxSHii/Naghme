@@ -61,10 +61,13 @@ typedef struct {
     int suggestion_count;
     int selected_suggestion;
 
-    // preferences view state (3 items: palette, album art, source order)
+    // preferences view state (palette, album art, source order, local music folder)
     int pref_selected;
     bool show_art_when_available;
     int fallback_order;
+    char music_dir[512];
+    bool editing_music_dir;
+    int local_track_count;
 } NaghmeUiState;
 
 typedef struct TuiRenderer TuiRenderer;
@@ -78,4 +81,4 @@ void tui_render(TuiRenderer *r, const NaghmeUiState *state, int cols, int rows);
 }
 #endif
 
-#endif
+#endif // NAGHME_TUI_H

@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -51,6 +52,19 @@ void plat_get_default_music_dir(char *out_buf, size_t buf_size);
 // external command execution (capture stdout for optional yt-dlp / curl) 
 bool plat_command_exists(const char *cmd_name);
 int  plat_run_capture(const char *cmd, char *out_buf, size_t out_cap);
+
+// returns directory containing the running naghme executable (no trailing slash)
+void plat_get_exe_dir(char *out_buf, size_t buf_size);
+
+// resolves a bundled helper binary (<exe_dir>/bin/<name>, <exe_dir>/<name>, or PATH)
+// returns true and writes full command/path into out_cmd
+bool plat_resolve_tool(const char *tool_name, char *out_cmd, size_t cap);
+
+// binary pipe helpers for streaming pcm audio from yt-dlp | ffmpeg
+FILE *plat_popen_read_bin(const char *cmd);
+int plat_pclose_bin(FILE *fp);
+
+
 
 #ifdef __cplusplus
 }

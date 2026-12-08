@@ -8,30 +8,31 @@
 extern "C" {
 #endif
 
-// instant local + author match (0 ms, never blocks on network or subprocesses)
+// instant local + author match (0 ms, never blocks)
 int providers_collect_instant(const NaghmeLibrary *local_lib,
                               const char *query,
                               NaghmeTrack *out_results,
                               int max_results);
 
-// combines local matches + all available online sources (yt-dlp youtube + archive fallback)
-// fallback_order: 0 = Local + YouTube + Archive, 1 = Local + Archive + YouTube
+// combines local matches + bundled/system yt-dlp youtube/ytmusic results
 int providers_collect_all_sources(const NaghmeLibrary *local_lib,
                                   const char *query,
                                   int fallback_order,
                                   NaghmeTrack *out_results,
                                   int max_results);
 
-// populates curated author tracks for the 'a' view and fallback recommendations
+// curated author tracks for 'a'
 int providers_load_author_tracks(NaghmeTrack *out_tracks, int max_tracks);
 
-// resolves a playable local path or direct audio url for miniaudio playback
-bool providers_resolve_playable(const NaghmeTrack *track,
-                                char *out_playable,
-                                int playable_cap);
+// builds either a local file path or a "yt-dlp ... | ffmpeg ..." pcm command
+// sets *out_is_pipe_cmd = true when audio_play_stream_cmd() should be used
+bool providers_prepare_playback(const NaghmeTrack *track,
+                                char *out_target,
+                                int target_cap,
+                                bool *out_is_pipe_cmd);
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif
+#endif // NAGHME_PROVIDERS_H

@@ -435,14 +435,18 @@ static void draw_search_view(TuiRenderer *r, const ThemePalette *pal,
 static void draw_preferences_view(TuiRenderer *r, const ThemePalette *pal,
                                   const NaghmeUiState *state,
                                   int frame_x, int frame_w, int start_y) {
-    int box_w = frame_w - 12;
-    if (box_w < 30) box_w = frame_w - 4;
-    if (box_w < 16) box_w = 16;
+    int box_w = frame_w - 10;
+    if (box_w < 34) box_w = frame_w - 4;
+    if (box_w < 18) box_w = 18;
     int box_x = frame_x + (frame_w - box_w) / 2;
     int y = start_y + 1;
 
-    draw_rounded_box(r, box_x, y, box_w, 8, pal->primary, pal->bg, false);
-    put_utf8_str(r, box_x + 2, y + 1, "Preferences  [Esc: back | Enter/Space: toggle]",
+    draw_rounded_box(r, box_x, y, box_w, 10, pal->primary, pal->bg, false);
+
+    const char *header_hint = state->editing_music_dir
+                            ? "Preferences  [Type folder path | Enter: save & scan | Esc: cancel]"
+                            : "Preferences  [Esc: back | Enter: toggle / edit path]";
+    put_utf8_str(r, box_x + 2, y + 1, header_hint,
                  pal->soft_fg, pal->bg, true, false, box_w - 4);
 
     const char *theme_name = (state->theme == THEME_OBSIDIAN_NEON_ROSE)
@@ -453,18 +457,32 @@ static void draw_preferences_view(TuiRenderer *r, const ThemePalette *pal,
                         ? "Local -> YouTube -> Archive"
                         : "Local -> Archive";
 
-    char rows[3][128];
+    char rows[4][640];
     snprintf(rows[0], sizeof(rows[0]), "Color Palette : %s", theme_name);
     snprintf(rows[1], sizeof(rows[1]), "Album Art     : %s", art_pref);
     snprintf(rows[2], sizeof(rows[2]), "Source Order  : %s", fb_pref);
 
-    for (int i = 0; i < 3; ++i) {
+    if (state->editing_music_dir) {
+        snprintf(rows[3], sizeof(rows[3]), "Music Folder  : [ %s▏ ]",
+                 state->music_dir[0] ? state->music_dir : "");
+    } else {
+        snprintf(rows[3], sizeof(rows[3]), "Music Folder  : %s (%d tracks)",
+                 state->music_dir[0] ? state->music_dir : "(not set)",
+                 state->local_track_count);
+    }
+
+    for (int i = 0; i < 4; ++i) {
         bool sel = (state->pref_selected == i);
+        Rgb row_fg = sel ? (i == 3 && state->editing_music_dir ? pal->primary : pal->text) : pal->muted;
         put_utf8_str(r, box_x + 3, y + 3 + i, sel ? "▸ " : "  ",
                      pal->primary, pal->bg, true, false, 2);
         put_utf8_str(r, box_x + 5, y + 3 + i, rows[i],
-                     sel ? pal->text : pal->muted, pal->bg, sel, !sel, box_w - 7);
+                     row_fg, pal->bg, sel, !sel, box_w - 7);
     }
+
+    put_utf8_str(r, box_x + 3, y + 8,
+                 "Tip: Press Enter on Music Folder to type or paste any local folder path.",
+                 pal->muted, pal->bg, false, true, box_w - 6);
 }
 
 static void draw_author_view(TuiRenderer *r, const ThemePalette *pal,

@@ -12,8 +12,12 @@ typedef struct AudioEngine AudioEngine;
 AudioEngine *audio_create(void);
 void audio_destroy(AudioEngine *eng);
 
-// loads and starts playing a local audio file (.mp3, .wav, .flac)
+// plays a local audio file (.mp3, .wav, .flac)
 bool audio_play_file(AudioEngine *eng, const char *filepath);
+
+// streams an online url (youtube / youtube music) via bundled/system yt-dlp + ffmpeg pcm pipe
+bool audio_play_stream_cmd(AudioEngine *eng, const char *pipe_cmd, int expected_duration_sec);
+
 void audio_stop(AudioEngine *eng);
 
 // playback controls
@@ -38,4 +42,4 @@ int audio_get_duration_sec(AudioEngine *eng);
 }
 #endif
 
-#endif 
+#endif
