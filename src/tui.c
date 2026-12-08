@@ -220,7 +220,7 @@ static void draw_rounded_box(TuiRenderer *r, int x, int y, int w, int h,
 static int draw_naghme_header(TuiRenderer *r, const ThemePalette *pal,
                               int frame_x, int frame_w, int top_y) {
     static const char *banner_wide[3] = {
-        "  ┌┐  ┌─┐┌─┐┬ ┬┌┬┐┌─┐",
+        "  ┌┐│ ┌─┐┌─┐┬ ┬┌┬┐┌─┐",
         "  │││ ├─┤│ ┬├─┤│││├┤ ",
         "  ┘└┘ ┴ ┴└─┘┴ ┴┴ ┴└─┘"
     };

@@ -18,12 +18,24 @@
 // simple default switch: THEME_OBSIDIAN_NEON_ROSE or THEME_MIDNIGHT_ROSE
 #define DEFAULT_THEME THEME_OBSIDIAN_NEON_ROSE
 
-#define SEARCH_DEBOUNCE_MS 800
+#define QUICK_REC_LIMIT     3
+#define FULL_SEARCH_LIMIT  12
+#define SEARCH_DEBOUNCE_MS  450
+#define SEARCH_CACHE_SLOTS   8
+
+typedef struct {
+    char query[NAGHME_MAX_STR];
+    int limit;
+    NaghmeTrack results[NAGHME_MAX_SUGGESTIONS];
+    int count;
+    bool valid;
+} SearchCacheEntry;
 
 typedef struct {
     NaghmeLibrary *local_lib;
     char query[NAGHME_MAX_STR];
     int fallback_order;
+    int limit;
     NaghmeTrack results[NAGHME_MAX_SUGGESTIONS];
     int result_count;
     volatile bool done;
@@ -47,12 +59,44 @@ typedef struct {
     // backup path if user presses Esc while editing music_dir
     char edit_dir_backup[512];
 
-    // debounce & background search state
+    // search cache, debounce & background search state
+    SearchCacheEntry cache[SEARCH_CACHE_SLOTS];
+    int cache_next_slot;
     bool debounce_pending;
     uint64_t debounce_due_ms;
     bool bg_inflight;
     BgSearchJob bg_job;
 } NaghmeApp;
+
+static const SearchCacheEntry *find_cached_search(const NaghmeApp *app, const char *query, int limit) {
+    if (!app || !query || !query[0]) return NULL;
+    for (int i = 0; i < SEARCH_CACHE_SLOTS; ++i) {
+        const SearchCacheEntry *c = &app->cache[i];
+        if (c->valid && c->limit == limit && strcmp(c->query, query) == 0) {
+            return c;
+        }
+    }
+    return NULL;
+}
+
+static void store_cached_search(NaghmeApp *app, const char *query, int limit,
+                                const NaghmeTrack *results, int count) {
+    if (!app || !query || !query[0] || !results || count <= 0) return;
+    int slot = app->cache_next_slot % SEARCH_CACHE_SLOTS;
+    app->cache_next_slot = (app->cache_next_slot + 1) % SEARCH_CACHE_SLOTS;
+
+    SearchCacheEntry *c = &app->cache[slot];
+    memset(c, 0, sizeof(*c));
+    snprintf(c->query, sizeof(c->query), "%s", query);
+    c->limit = limit;
+    int n = count;
+    if (n > NAGHME_MAX_SUGGESTIONS) n = NAGHME_MAX_SUGGESTIONS;
+    for (int i = 0; i < n; ++i) {
+        c->results[i] = results[i];
+    }
+    c->count = n;
+    c->valid = true;
+}
 
 #if defined(_WIN32)
 static DWORD WINAPI bg_search_worker(LPVOID param) {
@@ -62,6 +106,7 @@ static DWORD WINAPI bg_search_worker(LPVOID param) {
             job->local_lib,
             job->query,
             job->fallback_order,
+            job->limit,
             job->results,
             NAGHME_MAX_SUGGESTIONS);
         job->done = true;
@@ -76,6 +121,7 @@ static void *bg_search_worker(void *param) {
             job->local_lib,
             job->query,
             job->fallback_order,
+            job->limit,
             job->results,
             NAGHME_MAX_SUGGESTIONS);
         job->done = true;
@@ -84,13 +130,39 @@ static void *bg_search_worker(void *param) {
 }
 #endif
 
-static void launch_bg_search(NaghmeApp *app) {
+static void launch_bg_search_with_limit(NaghmeApp *app, int limit) {
     if (!app || app->bg_inflight || !app->ui.search_query[0]) return;
+
+    const SearchCacheEntry *cached = find_cached_search(app, app->ui.search_query, limit);
+    if (cached && cached->count > 0) {
+        for (int i = 0; i < cached->count; ++i) {
+            app->search_tracks[i] = cached->results[i];
+        }
+        app->search_track_count = cached->count;
+        app->ui.selected_suggestion = 0;
+        // sync_suggestions_to_ui is called right below
+        app->ui.suggestion_count = app->search_track_count;
+        for (int i = 0; i < app->search_track_count && i < NAGHME_MAX_SUGGESTIONS; ++i) {
+            const NaghmeTrack *t = &app->search_tracks[i];
+            const char *badge = (t->source == TRACK_SOURCE_LOCAL) ? "LOC" :
+                                (t->source == TRACK_SOURCE_YOUTUBE) ? "YT" :
+                                (t->source == TRACK_SOURCE_ARCHIVE) ? "NET" :
+                                (t->source == TRACK_SOURCE_AUTHOR) ? "AUTHOR" : "TRACK";
+            snprintf(app->ui.suggestions[i].title, NAGHME_MAX_STR, "[%s] %s — %s",
+                     badge, t->title, t->artist);
+            snprintf(app->ui.suggestions[i].artist, NAGHME_MAX_STR, "%s", t->artist);
+            snprintf(app->ui.suggestions[i].source_tag, sizeof(app->ui.suggestions[i].source_tag),
+                     "%s", badge);
+            app->ui.suggestions[i].duration_str[0] = '\0';
+        }
+        return;
+    }
 
     memset(&app->bg_job, 0, sizeof(app->bg_job));
     app->bg_job.local_lib = app->local_lib;
     snprintf(app->bg_job.query, sizeof(app->bg_job.query), "%s", app->ui.search_query);
     app->bg_job.fallback_order = app->ui.fallback_order;
+    app->bg_job.limit = limit;
     app->bg_job.done = false;
     app->bg_inflight = true;
 
@@ -151,8 +223,20 @@ static void on_query_edited(NaghmeApp *app) {
     sync_suggestions_to_ui(app);
 
     if (app->ui.search_query[0]) {
-        app->debounce_pending = true;
-        app->debounce_due_ms = plat_now_ms() + SEARCH_DEBOUNCE_MS;
+        const SearchCacheEntry *cached = find_cached_search(app, app->ui.search_query, QUICK_REC_LIMIT);
+        if (cached && cached->count > 0) {
+            int n = cached->count;
+            if (n > NAGHME_MAX_SUGGESTIONS) n = NAGHME_MAX_SUGGESTIONS;
+            for (int i = 0; i < n; ++i) {
+                app->search_tracks[i] = cached->results[i];
+            }
+            app->search_track_count = n;
+            sync_suggestions_to_ui(app);
+            app->debounce_pending = false;
+        } else {
+            app->debounce_pending = true;
+            app->debounce_due_ms = plat_now_ms() + SEARCH_DEBOUNCE_MS;
+        }
     } else {
         app->debounce_pending = false;
     }
@@ -163,11 +247,16 @@ static void poll_background_search(NaghmeApp *app) {
 
     if (app->debounce_pending && plat_now_ms() >= app->debounce_due_ms) {
         app->debounce_pending = false;
-        launch_bg_search(app);
+        launch_bg_search_with_limit(app, QUICK_REC_LIMIT);
     }
 
     if (app->bg_inflight && app->bg_job.done) {
         app->bg_inflight = false;
+
+        if (app->bg_job.result_count > 0) {
+            store_cached_search(app, app->bg_job.query, app->bg_job.limit,
+                                app->bg_job.results, app->bg_job.result_count);
+        }
 
         if (strcmp(app->bg_job.query, app->ui.search_query) == 0 &&
             app->bg_job.result_count > 0) {
@@ -431,6 +520,13 @@ int main(void) {
                     app.debounce_pending = false;
                     app.ui.view = VIEW_MAIN;
                     tui_invalidate(renderer);
+                } else if (ev.code == KEY_CHAR && (ev.ch == '\t' || ev.ch == '/')) {
+                    // expand from quick recommendations to full search list
+                    if (app.ui.search_query[0]) {
+                        app.debounce_pending = false;
+                        launch_bg_search_with_limit(&app, FULL_SEARCH_LIMIT);
+                        sync_suggestions_to_ui(&app);
+                    }
                 } else if (ev.code == KEY_BACKSPACE) {
                     size_t len = strlen(app.ui.search_query);
                     if (len > 0) {

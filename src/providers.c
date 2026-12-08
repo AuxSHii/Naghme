@@ -105,11 +105,19 @@ static int add_local_matches(const NaghmeLibrary *local_lib, const char *query,
     return count;
 }
 
-static int add_youtube_results(const char *query, NaghmeTrack *out_results,
+static int add_youtube_results(const char *query, int limit,
+                               NaghmeTrack *out_results,
                                int count, int max_results) {
     if (!query || !query[0] || count >= max_results) return count;
     ensure_tools_resolved();
     if (!g_ytdlp_cmd[0]) return count;
+
+    if (limit <= 0) limit = 3;
+    if (limit > 16) limit = 16;
+    if (count + limit > max_results) {
+        limit = max_results - count;
+    }
+    if (limit <= 0) return count;
 
     char safe_q[256];
     size_t k = 0;
@@ -122,17 +130,16 @@ static int add_youtube_results(const char *query, NaghmeTrack *out_results,
 
     char cmd[1280];
 #if defined(_WIN32)
-    // outer quotes are required on windows when both tool path and argument contain quotes
     snprintf(cmd, sizeof(cmd),
-             "\"%s --no-warnings --flat-playlist -j \"ytsearch6:%s\" 2>nul\"",
-             g_ytdlp_cmd, safe_q);
+             "\"%s --no-warnings --flat-playlist -j \"ytsearch%d:%s\" 2>nul\"",
+             g_ytdlp_cmd, limit, safe_q);
 #else
     snprintf(cmd, sizeof(cmd),
-             "%s --no-warnings --flat-playlist -j \"ytsearch6:%s\" 2>/dev/null",
-             g_ytdlp_cmd, safe_q);
+             "%s --no-warnings --flat-playlist -j \"ytsearch%d:%s\" 2>/dev/null",
+             g_ytdlp_cmd, limit, safe_q);
 #endif
 
-    const size_t cap = 262144;
+    const size_t cap = 524288;
     char *raw = (char *)malloc(cap);
     if (!raw) return count;
 
@@ -193,6 +200,30 @@ static int add_youtube_results(const char *query, NaghmeTrack *out_results,
     free(raw);
     return count;
 }
+
+int providers_collect_all_sources(const NaghmeLibrary *local_lib,
+                                  const char *query,
+                                  int fallback_order,
+                                  int limit,
+                                  NaghmeTrack *out_results,
+                                  int max_results) {
+    (void)fallback_order;
+    if (!out_results || max_results <= 0) return 0;
+    int count = add_local_matches(local_lib, query, out_results, 0, max_results);
+
+    if (query && query[0] && count < max_results) {
+        count = add_youtube_results(query, limit, out_results, count, max_results);
+    }
+    return count;
+}
+
+
+
+
+
+
+
+
 
 int providers_collect_instant(const NaghmeLibrary *local_lib,
                               const char *query,
@@ -276,20 +307,6 @@ bool providers_prepare_playback(const NaghmeTrack *track,
 
 
 
-int providers_collect_all_sources(const NaghmeLibrary *local_lib,
-                                  const char *query,
-                                  int fallback_order,
-                                  NaghmeTrack *out_results,
-                                  int max_results) {
-    (void)fallback_order;
-    if (!out_results || max_results <= 0) return 0;
-    int count = add_local_matches(local_lib, query, out_results, 0, max_results);
-
-    if (query && query[0] && count < max_results) {
-        count = add_youtube_results(query, out_results, count, max_results);
-    }
-    return count;
-}
 
 int providers_load_author_tracks(NaghmeTrack *out_tracks, int max_tracks) {
     if (!out_tracks || max_tracks <= 0) return 0;

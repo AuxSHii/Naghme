@@ -10,9 +10,34 @@ extern "C" {
 #endif
 
 #define NAGHME_MAX_STR 256
-#define NAGHME_MAX_SUGGESTIONS 12
+#define NAGHME_MAX_SUGGESTIONS 16
 #define NAGHME_ART_MAX_ROWS 14
 #define NAGHME_ART_MAX_COLS 32
+#define QUICK_REC_LIMIT 3
+#define FULL_SEARCH_LIMIT 12
+#define SEARCH_DEBOUNCE_MS 450
+#define SEARCH_CACHE_SLOTS 8
+
+typedef struct {
+    char query[NAGHME_MAX_STR];
+    int limit;
+    NaghmeTrack results[NAGHME_MAX_SUGGESTIONS];
+    int count;
+    bool valid;
+} SearchCacheEntry;
+
+typedef struct {
+    NaghmeLibrary *local_lib;
+    char query[NAGHME_MAX_STR];
+    int fallback_order;
+    int limit;
+    NaghmeTrack results[NAGHME_MAX_SUGGESTIONS];
+    int result_count;
+    volatile bool done;
+} BgSearchJob;
+
+
+
 
 typedef enum {
     THEME_OBSIDIAN_NEON_ROSE = 0, // #000000 / #CF0F47 / #FF0B55 / #FFDEDE
