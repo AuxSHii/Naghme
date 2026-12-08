@@ -120,55 +120,73 @@ static int add_youtube_results(const char *query, NaghmeTrack *out_results,
     }
     safe_q[k] = '\0';
 
-    char cmd[1024];
+    char cmd[1280];
 #if defined(_WIN32)
-    snprintf(cmd, sizeof(cmd), "%s --no-warnings --flat-playlist -j \"ytsearch6:%s\" 2>nul",
+    // outer quotes are required on windows when both tool path and argument contain quotes
+    snprintf(cmd, sizeof(cmd),
+             "\"%s --no-warnings --flat-playlist -j \"ytsearch6:%s\" 2>nul\"",
              g_ytdlp_cmd, safe_q);
 #else
-    snprintf(cmd, sizeof(cmd), "%s --no-warnings --flat-playlist -j \"ytsearch6:%s\" 2>/dev/null",
+    snprintf(cmd, sizeof(cmd),
+             "%s --no-warnings --flat-playlist -j \"ytsearch6:%s\" 2>/dev/null",
              g_ytdlp_cmd, safe_q);
 #endif
 
-    char *raw = (char *)malloc(65536);
+    const size_t cap = 262144;
+    char *raw = (char *)malloc(cap);
     if (!raw) return count;
 
-    if (plat_run_capture(cmd, raw, 65536) == 0 && raw[0]) {
-        char *line = strtok(raw, "\n");
-        while (line && count < max_results) {
-            char title[NAGHME_META_MAX] = {0};
-            char uploader[NAGHME_META_MAX] = {0};
-            char url[NAGHME_PATH_MAX] = {0};
-            char id[128] = {0};
+    int rc = plat_run_capture(cmd, raw, cap);
+    if ((rc == 0 || raw[0] == '{') && raw[0]) {
+        char *cursor = raw;
+        while (*cursor && count < max_results) {
+            char *nl = strchr(cursor, '\n');
+            if (nl) *nl = '\0';
 
-            extract_json_str(line, "title", title, sizeof(title));
-            extract_json_str(line, "uploader", uploader, sizeof(uploader));
-            extract_json_str(line, "url", url, sizeof(url));
-            extract_json_str(line, "id", id, sizeof(id));
-            int dur = extract_json_int(line, "duration");
+            sanitize_line(cursor);
+            if (cursor[0] == '{') {
+                char title[NAGHME_META_MAX] = {0};
+                char uploader[NAGHME_META_MAX] = {0};
+                char url[NAGHME_PATH_MAX] = {0};
+                char id[128] = {0};
 
-            if (!url[0] && id[0]) {
-                snprintf(url, sizeof(url), "https://music.youtube.com/watch?v=%s", id);
+                extract_json_str(cursor, "title", title, sizeof(title));
+                extract_json_str(cursor, "uploader", uploader, sizeof(uploader));
+                if (!uploader[0]) {
+                    extract_json_str(cursor, "channel", uploader, sizeof(uploader));
+                }
+                extract_json_str(cursor, "url", url, sizeof(url));
+                if (!url[0]) {
+                    extract_json_str(cursor, "webpage_url", url, sizeof(url));
+                }
+                extract_json_str(cursor, "id", id, sizeof(id));
+                int dur = extract_json_int(cursor, "duration");
+
+                if (!url[0] && id[0]) {
+                    snprintf(url, sizeof(url), "https://www.youtube.com/watch?v=%s", id);
+                }
+                if (!uploader[0]) {
+                    snprintf(uploader, sizeof(uploader), "YouTube Music");
+                }
+
+                sanitize_line(title);
+                sanitize_line(uploader);
+
+                if (title[0] && url[0] &&
+                    !already_present(out_results, count, title, url)) {
+                    NaghmeTrack t;
+                    memset(&t, 0, sizeof(t));
+                    snprintf(t.title, sizeof(t.title), "%s", title);
+                    snprintf(t.artist, sizeof(t.artist), "%s", uploader);
+                    snprintf(t.locator, sizeof(t.locator), "%s", url);
+                    t.source = TRACK_SOURCE_YOUTUBE;
+                    t.duration_sec = dur;
+                    out_results[count++] = t;
+                }
             }
-            if (!uploader[0]) {
-                snprintf(uploader, sizeof(uploader), "YouTube Music");
-            }
 
-            sanitize_line(title);
-            sanitize_line(uploader);
-
-            if (title[0] && url[0] &&
-                !already_present(out_results, count, title, url)) {
-                NaghmeTrack t;
-                memset(&t, 0, sizeof(t));
-                snprintf(t.title, sizeof(t.title), "%s", title);
-                snprintf(t.artist, sizeof(t.artist), "%s", uploader);
-                snprintf(t.locator, sizeof(t.locator), "%s", url);
-                t.source = TRACK_SOURCE_YOUTUBE;
-                t.duration_sec = dur;
-                out_results[count++] = t;
-            }
-
-            line = strtok(NULL, "\n");
+            if (!nl) break;
+            cursor = nl + 1;
         }
     }
 
@@ -183,11 +201,80 @@ int providers_collect_instant(const NaghmeLibrary *local_lib,
     if (!out_results || max_results <= 0) return 0;
     int count = add_local_matches(local_lib, query, out_results, 0, max_results);
 
-    if (count == 0 && (!query || !query[0])) {
+    // always keep recommendations populated so the list is never blank while online search runs
+    if (count == 0) {
         count = providers_load_author_tracks(out_results, max_results);
     }
     return count;
 }
+
+bool providers_prepare_playback(const NaghmeTrack *track,
+                                char *out_target,
+                                int target_cap,
+                                bool *out_is_pipe_cmd) {
+    if (!track || !out_target || target_cap <= 0 || !out_is_pipe_cmd) return false;
+    out_target[0] = '\0';
+    *out_is_pipe_cmd = false;
+
+    if (!track->locator[0]) return false;
+
+    // 1. local hard-drive file: open directly with miniaudio
+    if (track->source == TRACK_SOURCE_LOCAL) {
+        snprintf(out_target, (size_t)target_cap, "%s", track->locator);
+        *out_is_pipe_cmd = false;
+        return true;
+    }
+
+    ensure_tools_resolved();
+
+    // 2. youtube / youtube music: resolve direct stream url with yt-dlp -g, then decode via ffmpeg
+    if (track->source == TRACK_SOURCE_YOUTUBE && g_ytdlp_cmd[0] && g_ffmpeg_cmd[0]) {
+        char url_cmd[1280];
+        char direct_url[2048] = {0};
+#if defined(_WIN32)
+        snprintf(url_cmd, sizeof(url_cmd),
+                 "\"%s --no-warnings --no-playlist -f \"bestaudio[acodec!=none]/bestaudio/best\" -g \"%s\" 2>nul\"",
+                 g_ytdlp_cmd, track->locator);
+#else
+        snprintf(url_cmd, sizeof(url_cmd),
+                 "%s --no-warnings --no-playlist -f \"bestaudio[acodec!=none]/bestaudio/best\" -g \"%s\" 2>/dev/null",
+                 g_ytdlp_cmd, track->locator);
+#endif
+        if (plat_run_capture(url_cmd, direct_url, sizeof(direct_url)) == 0 && direct_url[0]) {
+            // take only first line if multiple urls returned
+            char *nl = strpbrk(direct_url, "\r\n");
+            if (nl) *nl = '\0';
+            sanitize_line(direct_url);
+
+            if (strncmp(direct_url, "http", 4) == 0) {
+#if defined(_WIN32)
+                snprintf(out_target, (size_t)target_cap,
+                         "\"%s -v quiet -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 2 -i \"%s\" -f s16le -ac 2 -ar 44100 pipe:1 2>nul\"",
+                         g_ffmpeg_cmd, direct_url);
+#else
+                snprintf(out_target, (size_t)target_cap,
+                         "%s -v quiet -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 2 -i \"%s\" -f s16le -ac 2 -ar 44100 pipe:1 2>/dev/null",
+                         g_ffmpeg_cmd, direct_url);
+#endif
+                *out_is_pipe_cmd = true;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // 3. direct http audio url fallback
+    if (strncmp(track->locator, "http://", 7) == 0 ||
+        strncmp(track->locator, "https://", 8) == 0) {
+        snprintf(out_target, (size_t)target_cap, "%s", track->locator);
+        *out_is_pipe_cmd = false;
+        return true;
+    }
+
+    return false;
+}
+
+
 
 int providers_collect_all_sources(const NaghmeLibrary *local_lib,
                                   const char *query,
@@ -240,46 +327,3 @@ int providers_load_author_tracks(NaghmeTrack *out_tracks, int max_tracks) {
     return total;
 }
 
-bool providers_prepare_playback(const NaghmeTrack *track,
-                                char *out_target,
-                                int target_cap,
-                                bool *out_is_pipe_cmd) {
-    if (!track || !out_target || target_cap <= 0 || !out_is_pipe_cmd) return false;
-    out_target[0] = '\0';
-    *out_is_pipe_cmd = false;
-
-    if (!track->locator[0]) return false;
-
-    // 1. local hard-drive file: open directly with miniaudio
-    if (track->source == TRACK_SOURCE_LOCAL) {
-        snprintf(out_target, (size_t)target_cap, "%s", track->locator);
-        *out_is_pipe_cmd = false;
-        return true;
-    }
-
-    // 2. online youtube / youtube music stream: pipe yt-dlp -> ffmpeg raw s16le 44.1khz stereo pcm
-    ensure_tools_resolved();
-    if (g_ytdlp_cmd[0] && g_ffmpeg_cmd[0]) {
-#if defined(_WIN32)
-        snprintf(out_target, (size_t)target_cap,
-                 "%s --no-warnings -f \"bestaudio/best\" -o - \"%s\" 2>nul | %s -v quiet -i pipe:0 -f s16le -ac 2 -ar 44100 pipe:1 2>nul",
-                 g_ytdlp_cmd, track->locator, g_ffmpeg_cmd);
-#else
-        snprintf(out_target, (size_t)target_cap,
-                 "%s --no-warnings -f \"bestaudio/best\" -o - \"%s\" 2>/dev/null | %s -v quiet -i pipe:0 -f s16le -ac 2 -ar 44100 pipe:1 2>/dev/null",
-                 g_ytdlp_cmd, track->locator, g_ffmpeg_cmd);
-#endif
-        *out_is_pipe_cmd = true;
-        return true;
-    }
-
-    // 3. direct http audio url fallback
-    if (strncmp(track->locator, "http://", 7) == 0 ||
-        strncmp(track->locator, "https://", 8) == 0) {
-        snprintf(out_target, (size_t)target_cap, "%s", track->locator);
-        *out_is_pipe_cmd = false;
-        return true;
-    }
-
-    return false;
-}

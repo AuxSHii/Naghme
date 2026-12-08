@@ -26,6 +26,7 @@ void audio_set_paused(AudioEngine *eng, bool paused);
 bool audio_is_playing(AudioEngine *eng);
 bool audio_is_loaded(AudioEngine *eng);
 bool audio_finished_track(AudioEngine *eng);
+bool audio_stream_failed(AudioEngine *eng);
 
 // seeking and volume (0.0 to 1.0)
 bool audio_seek_ratio(AudioEngine *eng, float ratio);

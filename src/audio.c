@@ -28,11 +28,12 @@ struct AudioEngine {
     bool engine_ready;
     bool sound_loaded;
 
-    // live pcm pipe stream state (yt-dlp | ffmpeg)
+    // live pcm pipe stream state (yt-dlp / ffmpeg)
     ma_device stream_dev;
     bool stream_dev_ready;
     bool stream_mode;
     bool stream_paused;
+    bool stream_had_audio;
     volatile bool stream_stop_req;
     volatile bool stream_eof;
 
@@ -119,6 +120,8 @@ static void *pcm_reader_thread(void *param) {
             break;
         }
 
+        eng->stream_had_audio = true;
+
         size_t w = eng->ring_write;
         size_t first = eng->ring_cap - w;
         if (first > n) first = n;
@@ -166,6 +169,7 @@ static void stop_stream_internal(AudioEngine *eng) {
 
     eng->stream_mode = false;
     eng->stream_paused = false;
+    eng->stream_had_audio = false;
     eng->stream_eof = false;
     eng->ring_read = 0;
     eng->ring_write = 0;
@@ -248,6 +252,7 @@ bool audio_play_stream_cmd(AudioEngine *eng, const char *pipe_cmd, int expected_
     eng->stream_stop_req = false;
     eng->stream_eof = false;
     eng->stream_paused = false;
+    eng->stream_had_audio = false;
     eng->ring_read = 0;
     eng->ring_write = 0;
     eng->stream_frames_played = 0;
@@ -329,10 +334,15 @@ bool audio_is_loaded(AudioEngine *eng) {
 bool audio_finished_track(AudioEngine *eng) {
     if (!eng) return false;
     if (eng->stream_mode) {
-        return eng->stream_eof && ring_available_read(eng) == 0;
+        return eng->stream_eof && eng->stream_had_audio && ring_available_read(eng) == 0;
     }
     if (!eng->sound_loaded) return false;
     return ma_sound_at_end(&eng->sound) == MA_TRUE;
+}
+
+bool audio_stream_failed(AudioEngine *eng) {
+    if (!eng || !eng->stream_mode) return false;
+    return eng->stream_eof && !eng->stream_had_audio;
 }
 
 bool audio_seek_ratio(AudioEngine *eng, float ratio) {

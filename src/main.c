@@ -18,7 +18,7 @@
 // simple default switch: THEME_OBSIDIAN_NEON_ROSE or THEME_MIDNIGHT_ROSE
 #define DEFAULT_THEME THEME_OBSIDIAN_NEON_ROSE
 
-#define SEARCH_DEBOUNCE_MS 300
+#define SEARCH_DEBOUNCE_MS 800
 
 typedef struct {
     NaghmeLibrary *local_lib;
@@ -326,6 +326,13 @@ static void sync_audio_progress(NaghmeApp *app) {
     if (!app || !app->audio) return;
 
     if (audio_is_loaded(app->audio)) {
+        if (audio_stream_failed(app->audio)) {
+            audio_stop(app->audio);
+            app->ui.now_playing.is_playing = false;
+            snprintf(app->ui.now_playing.source_tag, sizeof(app->ui.now_playing.source_tag), "ERR");
+            return;
+        }
+
         app->ui.now_playing.is_playing = audio_is_playing(app->audio);
         app->ui.now_playing.progress = audio_get_progress(app->audio);
         app->ui.now_playing.elapsed_sec = audio_get_elapsed_sec(app->audio);
@@ -334,7 +341,10 @@ static void sync_audio_progress(NaghmeApp *app) {
             app->ui.now_playing.duration_sec = dur;
         }
 
-        if (audio_finished_track(app->audio) && app->search_track_count > 0) {
+        // only auto-advance if the track actually played at least 3 seconds
+        if (audio_finished_track(app->audio) &&
+            app->ui.now_playing.elapsed_sec >= 3 &&
+            app->search_track_count > 0) {
             int next_idx = (app->ui.selected_suggestion + 1) % app->search_track_count;
             app->ui.selected_suggestion = next_idx;
             start_track(app, &app->search_tracks[next_idx]);
