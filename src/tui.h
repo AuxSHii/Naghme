@@ -1,9 +1,11 @@
 #ifndef NAGHME_TUI_H
 #define NAGHME_TUI_H
 
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "library.h"
 
 #ifdef __cplusplus
 extern "C" {

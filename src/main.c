@@ -23,23 +23,6 @@
 #define SEARCH_DEBOUNCE_MS  450
 #define SEARCH_CACHE_SLOTS   8
 
-typedef struct {
-    char query[NAGHME_MAX_STR];
-    int limit;
-    NaghmeTrack results[NAGHME_MAX_SUGGESTIONS];
-    int count;
-    bool valid;
-} SearchCacheEntry;
-
-typedef struct {
-    NaghmeLibrary *local_lib;
-    char query[NAGHME_MAX_STR];
-    int fallback_order;
-    int limit;
-    NaghmeTrack results[NAGHME_MAX_SUGGESTIONS];
-    int result_count;
-    volatile bool done;
-} BgSearchJob;
 
 typedef struct {
     NaghmeUiState ui;
