@@ -42,6 +42,7 @@ typedef struct {
     char artist[NAGHME_MAX_STR];
     char source_tag[16];
     char duration_str[16];
+    bool pure_audio;
 } NaghmeSuggestion;
 
 typedef struct {

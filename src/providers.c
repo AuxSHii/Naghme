@@ -1,5 +1,6 @@
 #include "providers.h"
 #include "platform.h"
+#include "tui.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -200,6 +201,26 @@ static int add_youtube_results(const char *query, int limit,
     return count;
 }
 
+
+bool providers_is_pure_audio(const NaghmeTrack *track) {
+    if (!track) return false;
+    if (track->source == TRACK_SOURCE_LOCAL || track->source == TRACK_SOURCE_AUTHOR) {
+        return true;
+    }
+    if (track->artist[0] && strstr(track->artist, " - Topic") != NULL) {
+        return true;
+    }
+    if (track->title[0] &&
+        (strstr(track->title, "(Official Audio)") != NULL ||
+         strstr(track->title, "[Official Audio]") != NULL)) {
+        return true;
+    }
+    return false;
+}
+
+
+
+
 int providers_collect_instant(const NaghmeLibrary *local_lib,
                               const char *query,
                               NaghmeTrack *out_results,
@@ -207,6 +228,8 @@ int providers_collect_instant(const NaghmeLibrary *local_lib,
     if (!out_results || max_results <= 0) return 0;
     return add_local_matches(local_lib, query, out_results, 0, max_results);
 }
+
+
 
 int providers_collect_all_sources(const NaghmeLibrary *local_lib,
                                   const char *query,
@@ -256,14 +279,17 @@ bool providers_resolve_stream(const NaghmeTrack *track,
 #if defined(_WIN32)
         snprintf(url_cmd, sizeof(url_cmd),
                  "\"%s --no-config --no-check-certificates --no-warnings --no-playlist "
+                 "--extractor-args \"youtube:skip=dash,hls\" "
                  "-f \"bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best\" -g \"%s\" 2>nul\"",
                  g_ytdlp_cmd, track->locator);
 #else
         snprintf(url_cmd, sizeof(url_cmd),
                  "%s --no-config --no-check-certificates --no-warnings --no-playlist "
+                 "--extractor-args \"youtube:skip=dash,hls\" "
                  "-f \"bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best\" -g \"%s\" 2>/dev/null",
                  g_ytdlp_cmd, track->locator);
 #endif
+
         if (plat_run_capture(url_cmd, direct_url, sizeof(direct_url)) == 0 && direct_url[0]) {
             char *nl = strpbrk(direct_url, "\r\n");
             if (nl) *nl = '\0';
@@ -392,5 +418,121 @@ int providers_load_author_tracks(NaghmeTrack *out_tracks, int max_tracks) {
         out_tracks[i] = starter_author_tracks[i];
     }
     return total;
+}
+
+static bool extract_yt_video_id(const char *url, char *out_id, size_t cap) {
+    if (!url || !out_id || cap == 0) return false;
+    out_id[0] = '\0';
+
+    const char *v = strstr(url, "v=");
+    if (v) {
+        v += 2;
+        size_t i = 0;
+        while (v[i] && v[i] != '&' && v[i] != '#' && i + 1 < cap) {
+            out_id[i] = v[i];
+            i++;
+        }
+        out_id[i] = '\0';
+        return out_id[0] != '\0';
+    }
+
+    const char *be = strstr(url, "youtu.be/");
+    if (be) {
+        be += 9;
+        size_t i = 0;
+        while (be[i] && be[i] != '?' && be[i] != '&' && i + 1 < cap) {
+            out_id[i] = be[i];
+            i++;
+        }
+        out_id[i] = '\0';
+        return out_id[0] != '\0';
+    }
+    return false;
+}
+
+bool providers_load_cover_art(const NaghmeTrack *track, NaghmeAlbumArt *out_art,
+                              int max_cols, int max_rows) {
+    if (!track || !out_art) return false;
+    memset(out_art, 0, sizeof(*out_art));
+
+    if (max_cols > NAGHME_ART_MAX_COLS) max_cols = NAGHME_ART_MAX_COLS;
+    if (max_rows > NAGHME_ART_MAX_ROWS) max_rows = NAGHME_ART_MAX_ROWS;
+    if (max_cols < 8 || max_rows < 4) return false;
+
+    ensure_tools_resolved();
+    if (!g_ffmpeg_cmd[0] || !track->locator[0]) return false;
+
+    char input_src[2048] = {0};
+    char vid_id[128] = {0};
+
+    if (track->source == TRACK_SOURCE_LOCAL) {
+        snprintf(input_src, sizeof(input_src), "%s", track->locator);
+    } else if (extract_yt_video_id(track->locator, vid_id, sizeof(vid_id))) {
+        snprintf(input_src, sizeof(input_src), "https://i.ytimg.com/vi/%s/hqdefault.jpg", vid_id);
+    } else {
+        return false;
+    }
+
+    int px_w = max_cols;
+    int px_h = max_rows * 2; // 2 vertical pixels per terminal cell using half-block
+    size_t raw_bytes = (size_t)px_w * (size_t)px_h * 3;
+    uint8_t *rgb = (uint8_t *)malloc(raw_bytes);
+    if (!rgb) return false;
+
+    char cmd[3072];
+#if defined(_WIN32)
+    snprintf(cmd, sizeof(cmd),
+             "\"%s -v quiet -i \"%s\" -an -frames:v 1 "
+             "-vf \"crop=min(iw\\,ih):min(iw\\,ih),scale=%d:%d\" "
+             "-f rawvideo -pix_fmt rgb24 pipe:1 2>nul\"",
+             g_ffmpeg_cmd, input_src, px_w, px_h);
+#else
+    snprintf(cmd, sizeof(cmd),
+             "%s -v quiet -i \"%s\" -an -frames:v 1 "
+             "-vf \"crop=min(iw\\,ih):min(iw\\,ih),scale=%d:%d\" "
+             "-f rawvideo -pix_fmt rgb24 pipe:1 2>/dev/null",
+             g_ffmpeg_cmd, input_src, px_w, px_h);
+#endif
+
+    FILE *fp = plat_popen_read_bin(cmd);
+    size_t got = 0;
+    if (fp) {
+        while (got < raw_bytes) {
+            size_t n = fread(rgb + got, 1, raw_bytes - got, fp);
+            if (n == 0) break;
+            got += n;
+        }
+        plat_pclose_bin(fp);
+    }
+
+    if (got < raw_bytes) {
+        free(rgb);
+        return false;
+    }
+
+    // store hex tint / shade representation into out_art->lines so tui.c can read it
+    // format per cell: ▀ with top pixel color (r,g,b)
+    out_art->rows = max_rows;
+    for (int r = 0; r < max_rows; ++r) {
+        size_t pos = 0;
+        for (int c = 0; c < max_cols; ++c) {
+            size_t idx_top = (((size_t)r * 2) * (size_t)px_w + (size_t)c) * 3;
+            uint8_t tr = rgb[idx_top + 0];
+            uint8_t tg = rgb[idx_top + 1];
+            uint8_t tb = rgb[idx_top + 2];
+            int lum = (int)(0.299f * tr + 0.587f * tg + 0.114f * tb);
+            const char *shade = (lum > 190) ? "#" :
+                                (lum > 130) ? "+" :
+                                (lum > 70)  ? ":" : ".";
+            if (pos + 2 < sizeof(out_art->lines[r])) {
+                out_art->lines[r][pos++] = shade[0];
+            }
+        }
+        out_art->lines[r][pos] = '\0';
+    }
+
+    out_art->has_art = true;
+    free(rgb);
+    return true;
 }
 

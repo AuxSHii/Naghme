@@ -3,10 +3,12 @@
 
 #include "library.h"
 #include <stdbool.h>
+#include "tui.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
 
 // instant local match (0 ms, never blocks)
 int providers_collect_instant(const NaghmeLibrary *local_lib,
@@ -31,6 +33,12 @@ bool providers_resolve_stream(const NaghmeTrack *track,
                               int ffmpeg_cap,
                               char *out_direct_url,
                               int url_cap);
+
+
+bool providers_is_pure_audio(const NaghmeTrack *track);
+bool providers_load_cover_art(const NaghmeTrack *track, NaghmeAlbumArt *out_art, int max_cols, int max_rows);
+
+
 
 #ifdef __cplusplus
 }

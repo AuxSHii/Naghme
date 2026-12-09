@@ -309,7 +309,6 @@ static void draw_volume_hud(TuiRenderer *r, const ThemePalette *pal,
     snprintf(pct_str, sizeof(pct_str), "%3d%%", pct);
     put_utf8_str(r, hud_x + hud_w - 6, hud_y + 1, pct_str, pal->text, pal->bg, true, false, 5);
 }
-
 static void draw_player_bar(TuiRenderer *r, const ThemePalette *pal,
                             const NaghmeNowPlaying *np,
                             int frame_x, int frame_w, int bottom_y) {
@@ -326,14 +325,18 @@ static void draw_player_bar(TuiRenderer *r, const ThemePalette *pal,
 
     const char *title = (np && np->title[0]) ? np->title : "Song title";
     const char *artist = (np && np->artist[0]) ? np->artist : "Artists name";
+    const char *state_sym = (np && np->is_playing) ? "▸ " : "‖ ";
 
-    put_utf8_str(r, block_x, title_y, title,
+    char title_buf[NAGHME_MAX_STR + 8];
+    snprintf(title_buf, sizeof(title_buf), "%s%s", state_sym, title);
+    put_utf8_str(r, block_x, title_y, title_buf,
                  pal->text, pal->bg, true, false, bar_w);
+
     if (np && np->is_buffering) {
         const char *buf_tag = "BUFFERING...";
         int blen = utf8_cell_len(buf_tag);
         int bx = block_x + bar_w - blen;
-        if (bx > block_x + utf8_cell_len(title) + 2) {
+        if (bx > block_x + utf8_cell_len(title_buf) + 2) {
             put_utf8_str(r, bx, title_y, buf_tag, pal->primary, pal->bg, true, false, blen);
         }
     }
@@ -380,6 +383,8 @@ static void draw_player_bar(TuiRenderer *r, const ThemePalette *pal,
         }
     }
 }
+
+
 
 static void draw_center_album_art(TuiRenderer *r, const ThemePalette *pal,
                                    const NaghmeAlbumArt *art,
