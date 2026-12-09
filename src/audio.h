@@ -18,6 +18,11 @@ bool audio_play_file(AudioEngine *eng, const char *filepath);
 // streams an online url (youtube / youtube music) via bundled/system yt-dlp + ffmpeg pcm pipe
 bool audio_play_stream_cmd(AudioEngine *eng, const char *pipe_cmd, int expected_duration_sec);
 
+// streams a resolved direct url via ffmpeg starting at start_sec (supports seeking)
+bool audio_play_stream_url(AudioEngine *eng, const char *ffmpeg_cmd,
+                           const char *direct_url, int start_sec,
+                           int expected_duration_sec);
+
 void audio_stop(AudioEngine *eng);
 
 // playback controls
@@ -25,6 +30,7 @@ void audio_toggle_pause(AudioEngine *eng);
 void audio_set_paused(AudioEngine *eng, bool paused);
 bool audio_is_playing(AudioEngine *eng);
 bool audio_is_loaded(AudioEngine *eng);
+bool audio_is_buffering(AudioEngine *eng);
 bool audio_finished_track(AudioEngine *eng);
 bool audio_stream_failed(AudioEngine *eng);
 

@@ -1,0 +1,669 @@
+#include "audio.h"
+#include "library.h"
+#include "platform.h"
+#include "providers.h"
+#include "tui.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(_WIN32)
+    #define WIN32_LEAN_AND_MEAN
+    #include <windows.h>
+#else
+    #include <pthread.h>
+#endif
+
+// simple default switch: THEME_OBSIDIAN_NEON_ROSE or THEME_MIDNIGHT_ROSE
+#define DEFAULT_THEME THEME_OBSIDIAN_NEON_ROSE
+
+#define QUICK_REC_LIMIT     3
+#define FULL_SEARCH_LIMIT  12
+#define SEARCH_DEBOUNCE_MS  450
+#define SEARCH_CACHE_SLOTS   8
+#define QUICK_REC_LIMIT     3
+#define FULL_SEARCH_LIMIT  12
+#define SEARCH_DEBOUNCE_MS  450
+#define SEARCH_CACHE_SLOTS   8
+
+typedef struct {
+    char query[NAGHME_MAX_STR];
+    int limit;
+    NaghmeTrack results[NAGHME_MAX_SUGGESTIONS];
+    int count;
+    bool valid;
+} SearchCacheEntry;
+
+typedef struct {
+    NaghmeLibrary *local_lib;
+    char query[NAGHME_MAX_STR];
+    int fallback_order;
+    int limit;
+    NaghmeTrack results[NAGHME_MAX_SUGGESTIONS];
+    int result_count;
+    volatile bool done;
+} BgSearchJob;
+
+
+
+typedef struct {
+    NaghmeUiState ui;
+    AudioEngine *audio;
+    NaghmeLibrary *local_lib;
+
+    NaghmeTrack search_tracks[NAGHME_MAX_SUGGESTIONS];
+    int search_track_count;
+
+    NaghmeTrack author_tracks[NAGHME_MAX_SUGGESTIONS];
+    int author_track_count;
+    int author_selected;
+
+    NaghmeTrack active_track;
+    bool has_active_track;
+
+    // backup path if user presses Esc while editing music_dir
+    char edit_dir_backup[512];
+
+    // search cache, debounce & background search state
+    SearchCacheEntry cache[SEARCH_CACHE_SLOTS];
+    int cache_next_slot;
+    bool debounce_pending;
+    uint64_t debounce_due_ms;
+    bool bg_inflight;
+    BgSearchJob bg_job;
+} NaghmeApp;
+
+static const SearchCacheEntry *find_cached_search(const NaghmeApp *app, const char *query, int limit) {
+    if (!app || !query || !query[0]) return NULL;
+    for (int i = 0; i < SEARCH_CACHE_SLOTS; ++i) {
+        const SearchCacheEntry *c = &app->cache[i];
+        if (c->valid && c->limit == limit && strcmp(c->query, query) == 0) {
+            return c;
+        }
+    }
+    return NULL;
+}
+
+static void store_cached_search(NaghmeApp *app, const char *query, int limit,
+                                const NaghmeTrack *results, int count) {
+    if (!app || !query || !query[0] || !results || count <= 0) return;
+    int slot = app->cache_next_slot % SEARCH_CACHE_SLOTS;
+    app->cache_next_slot = (app->cache_next_slot + 1) % SEARCH_CACHE_SLOTS;
+
+    SearchCacheEntry *c = &app->cache[slot];
+    memset(c, 0, sizeof(*c));
+    snprintf(c->query, sizeof(c->query), "%s", query);
+    c->limit = limit;
+    int n = count;
+    if (n > NAGHME_MAX_SUGGESTIONS) n = NAGHME_MAX_SUGGESTIONS;
+    for (int i = 0; i < n; ++i) {
+        c->results[i] = results[i];
+    }
+    c->count = n;
+    c->valid = true;
+}
+
+#if defined(_WIN32)
+static DWORD WINAPI bg_search_worker(LPVOID param) {
+    BgSearchJob *job = (BgSearchJob *)param;
+    if (job) {
+        job->result_count = providers_collect_all_sources(
+            job->local_lib,
+            job->query,
+            job->fallback_order,
+            job->limit,
+            job->results,
+            NAGHME_MAX_SUGGESTIONS);
+        job->done = true;
+    }
+    return 0;
+}
+#else
+static void *bg_search_worker(void *param) {
+    BgSearchJob *job = (BgSearchJob *)param;
+    if (job) {
+        job->result_count = providers_collect_all_sources(
+            job->local_lib,
+            job->query,
+            job->fallback_order,
+            job->limit,
+            job->results,
+            NAGHME_MAX_SUGGESTIONS);
+        job->done = true;
+    }
+    return NULL;
+}
+#endif
+
+static void launch_bg_search_with_limit(NaghmeApp *app, int limit) {
+    if (!app || app->bg_inflight || !app->ui.search_query[0]) return;
+
+    const SearchCacheEntry *cached = find_cached_search(app, app->ui.search_query, limit);
+    if (cached && cached->count > 0) {
+        for (int i = 0; i < cached->count; ++i) {
+            app->search_tracks[i] = cached->results[i];
+        }
+        app->search_track_count = cached->count;
+        app->ui.selected_suggestion = 0;
+        // sync_suggestions_to_ui is called right below
+        app->ui.suggestion_count = app->search_track_count;
+        for (int i = 0; i < app->search_track_count && i < NAGHME_MAX_SUGGESTIONS; ++i) {
+            const NaghmeTrack *t = &app->search_tracks[i];
+            const char *badge = (t->source == TRACK_SOURCE_LOCAL) ? "LOC" :
+                                (t->source == TRACK_SOURCE_YOUTUBE) ? "YT" :
+                                (t->source == TRACK_SOURCE_ARCHIVE) ? "NET" :
+                                (t->source == TRACK_SOURCE_AUTHOR) ? "AUTHOR" : "TRACK";
+            snprintf(app->ui.suggestions[i].title, NAGHME_MAX_STR, "[%s] %s — %s",
+                     badge, t->title, t->artist);
+            snprintf(app->ui.suggestions[i].artist, NAGHME_MAX_STR, "%s", t->artist);
+            snprintf(app->ui.suggestions[i].source_tag, sizeof(app->ui.suggestions[i].source_tag),
+                     "%s", badge);
+            app->ui.suggestions[i].duration_str[0] = '\0';
+        }
+        return;
+    }
+
+    memset(&app->bg_job, 0, sizeof(app->bg_job));
+    app->bg_job.local_lib = app->local_lib;
+    snprintf(app->bg_job.query, sizeof(app->bg_job.query), "%s", app->ui.search_query);
+    app->bg_job.fallback_order = app->ui.fallback_order;
+    app->bg_job.limit = limit;
+    app->bg_job.done = false;
+    app->bg_inflight = true;
+
+#if defined(_WIN32)
+    HANDLE th = CreateThread(NULL, 0, bg_search_worker, &app->bg_job, 0, NULL);
+    if (th) {
+        CloseHandle(th);
+    } else {
+        bg_search_worker(&app->bg_job);
+    }
+#else
+    pthread_t th;
+    if (pthread_create(&th, NULL, bg_search_worker, &app->bg_job) == 0) {
+        pthread_detach(th);
+    } else {
+        bg_search_worker(&app->bg_job);
+    }
+#endif
+}
+
+static const char *source_badge_str(TrackSourceType src) {
+    switch (src) {
+        case TRACK_SOURCE_LOCAL:   return "LOC";
+        case TRACK_SOURCE_YOUTUBE: return "YT";
+        case TRACK_SOURCE_ARCHIVE: return "NET";
+        case TRACK_SOURCE_AUTHOR:  return "AUTHOR";
+        default:                   return "TRACK";
+    }
+}
+
+static void sync_suggestions_to_ui(NaghmeApp *app) {
+    if (!app) return;
+    app->ui.suggestion_count = app->search_track_count;
+    if (app->ui.selected_suggestion >= app->ui.suggestion_count) {
+        app->ui.selected_suggestion = 0;
+    }
+
+    for (int i = 0; i < app->search_track_count && i < NAGHME_MAX_SUGGESTIONS; ++i) {
+        const NaghmeTrack *t = &app->search_tracks[i];
+        snprintf(app->ui.suggestions[i].title, NAGHME_MAX_STR, "[%s] %s — %s",
+                 source_badge_str(t->source), t->title, t->artist);
+        snprintf(app->ui.suggestions[i].artist, NAGHME_MAX_STR, "%s", t->artist);
+        snprintf(app->ui.suggestions[i].source_tag, sizeof(app->ui.suggestions[i].source_tag),
+                 "%s", source_badge_str(t->source));
+        app->ui.suggestions[i].duration_str[0] = '\0';
+    }
+}
+
+static void on_query_edited(NaghmeApp *app) {
+    if (!app) return;
+
+    app->search_track_count = providers_collect_instant(
+        app->local_lib,
+        app->ui.search_query,
+        app->search_tracks,
+        NAGHME_MAX_SUGGESTIONS);
+    app->ui.selected_suggestion = 0;
+    sync_suggestions_to_ui(app);
+
+    if (app->ui.search_query[0]) {
+        const SearchCacheEntry *cached = find_cached_search(app, app->ui.search_query, QUICK_REC_LIMIT);
+        if (cached && cached->count > 0) {
+            int n = cached->count;
+            if (n > NAGHME_MAX_SUGGESTIONS) n = NAGHME_MAX_SUGGESTIONS;
+            for (int i = 0; i < n; ++i) {
+                app->search_tracks[i] = cached->results[i];
+            }
+            app->search_track_count = n;
+            sync_suggestions_to_ui(app);
+            app->debounce_pending = false;
+        } else {
+            app->debounce_pending = true;
+            app->debounce_due_ms = plat_now_ms() + SEARCH_DEBOUNCE_MS;
+        }
+    } else {
+        app->debounce_pending = false;
+    }
+}
+
+static void poll_background_search(NaghmeApp *app) {
+    if (!app) return;
+
+    if (app->debounce_pending && plat_now_ms() >= app->debounce_due_ms) {
+        app->debounce_pending = false;
+        launch_bg_search_with_limit(app, QUICK_REC_LIMIT);
+    }
+
+    if (app->bg_inflight && app->bg_job.done) {
+        app->bg_inflight = false;
+
+        if (app->bg_job.result_count > 0) {
+            store_cached_search(app, app->bg_job.query, app->bg_job.limit,
+                                app->bg_job.results, app->bg_job.result_count);
+        }
+
+        if (strcmp(app->bg_job.query, app->ui.search_query) == 0 &&
+            app->bg_job.result_count > 0) {
+            int n = app->bg_job.result_count;
+            if (n > NAGHME_MAX_SUGGESTIONS) n = NAGHME_MAX_SUGGESTIONS;
+            for (int i = 0; i < n; ++i) {
+                app->search_tracks[i] = app->bg_job.results[i];
+            }
+            app->search_track_count = n;
+            sync_suggestions_to_ui(app);
+        }
+    }
+}
+
+static void get_config_path(char *out_path, size_t cap) {
+    char exe_dir[NAGHME_PATH_MAX];
+    plat_get_exe_dir(exe_dir, sizeof(exe_dir));
+#if defined(_WIN32)
+    snprintf(out_path, cap, "%s\\naghme.cfg", exe_dir);
+#else
+    snprintf(out_path, cap, "%s/naghme.cfg", exe_dir);
+#endif
+}
+
+static void save_preferences_config(const NaghmeApp *app) {
+    if (!app) return;
+    char cfg_path[NAGHME_PATH_MAX];
+    get_config_path(cfg_path, sizeof(cfg_path));
+
+    FILE *fp = fopen(cfg_path, "w");
+    if (!fp) return;
+    fprintf(fp, "theme=%d\n", (int)app->ui.theme);
+    fprintf(fp, "album_art=%d\n", app->ui.show_art_when_available ? 1 : 0);
+    fprintf(fp, "fallback_order=%d\n", app->ui.fallback_order);
+    fprintf(fp, "music_dir=%s\n", app->ui.music_dir);
+    fclose(fp);
+}
+
+static void load_preferences_config(NaghmeApp *app) {
+    if (!app) return;
+    char cfg_path[NAGHME_PATH_MAX];
+    get_config_path(cfg_path, sizeof(cfg_path));
+
+    FILE *fp = fopen(cfg_path, "r");
+    if (!fp) return;
+
+    char line[640];
+    while (fgets(line, sizeof(line), fp)) {
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == '\n')) {
+            line[--len] = '\0';
+        }
+        if (strncmp(line, "theme=", 6) == 0) {
+            int t = atoi(line + 6);
+            app->ui.theme = (t == 1) ? THEME_MIDNIGHT_ROSE : THEME_OBSIDIAN_NEON_ROSE;
+        } else if (strncmp(line, "album_art=", 10) == 0) {
+            app->ui.show_art_when_available = (atoi(line + 10) != 0);
+        } else if (strncmp(line, "fallback_order=", 15) == 0) {
+            app->ui.fallback_order = (atoi(line + 15) == 1) ? 1 : 0;
+        } else if (strncmp(line, "music_dir=", 10) == 0 && line[10]) {
+            snprintf(app->ui.music_dir, sizeof(app->ui.music_dir), "%s", line + 10);
+        }
+    }
+    fclose(fp);
+}
+
+static void rescan_local_library(NaghmeApp *app) {
+    if (!app || !app->local_lib) return;
+    lib_clear(app->local_lib);
+    app->ui.local_track_count = 0;
+
+    // strip surrounding quotes if user pasted a quoted path like "D:\Songs"
+    size_t len = strlen(app->ui.music_dir);
+    if (len >= 2 && app->ui.music_dir[0] == '"' && app->ui.music_dir[len - 1] == '"') {
+        memmove(app->ui.music_dir, app->ui.music_dir + 1, len - 2);
+        app->ui.music_dir[len - 2] = '\0';
+    }
+
+    if (app->ui.music_dir[0] && plat_dir_exists(app->ui.music_dir)) {
+        app->ui.local_track_count = lib_scan_directory(app->local_lib, app->ui.music_dir);
+    }
+    on_query_edited(app);
+}
+
+static bool start_track(NaghmeApp *app, const NaghmeTrack *track) {
+    if (!app || !track) return false;
+
+    char target[2048] = {0};
+    bool is_pipe_cmd = false;
+    bool ok = false;
+
+    if (providers_prepare_playback(track, target, sizeof(target), &is_pipe_cmd) && app->audio) {
+        if (is_pipe_cmd) {
+            ok = audio_play_stream_cmd(app->audio, target, track->duration_sec);
+        } else {
+            ok = audio_play_file(app->audio, target);
+        }
+    }
+
+    if (ok) {
+        app->active_track = *track;
+        app->has_active_track = true;
+        snprintf(app->ui.now_playing.title, NAGHME_MAX_STR, "%s", track->title);
+        snprintf(app->ui.now_playing.artist, NAGHME_MAX_STR, "%s", track->artist);
+        snprintf(app->ui.now_playing.source_tag, sizeof(app->ui.now_playing.source_tag),
+                 "%s", source_badge_str(track->source));
+        app->ui.now_playing.is_playing = true;
+        app->ui.now_playing.progress = 0.0f;
+        app->ui.now_playing.elapsed_sec = 0;
+        app->ui.now_playing.duration_sec = audio_get_duration_sec(app->audio);
+        return true;
+    }
+
+    app->active_track = *track;
+    app->has_active_track = true;
+    snprintf(app->ui.now_playing.title, NAGHME_MAX_STR, "%s", track->title);
+    snprintf(app->ui.now_playing.artist, NAGHME_MAX_STR, "%s", track->artist);
+    snprintf(app->ui.now_playing.source_tag, sizeof(app->ui.now_playing.source_tag),
+             track->locator[0] ? "NEED BIN" : "SOON");
+    app->ui.now_playing.is_playing = false;
+    app->ui.now_playing.progress = 0.0f;
+    app->ui.now_playing.elapsed_sec = 0;
+    app->ui.now_playing.duration_sec = 0;
+    return false;
+}
+
+static void activate_preference_row(NaghmeApp *app, TuiRenderer *renderer, int row) {
+    if (!app) return;
+
+    if (row == 0) {
+        // row 0: color palette only
+        app->ui.theme = (app->ui.theme == THEME_OBSIDIAN_NEON_ROSE)
+                            ? THEME_MIDNIGHT_ROSE
+                            : THEME_OBSIDIAN_NEON_ROSE;
+        save_preferences_config(app);
+        if (renderer) tui_invalidate(renderer);
+    } else if (row == 1) {
+        // row 1: album art visibility only
+        app->ui.show_art_when_available = !app->ui.show_art_when_available;
+        save_preferences_config(app);
+        if (renderer) tui_invalidate(renderer);
+    } else if (row == 2) {
+        // row 2: source fallback order only
+        app->ui.fallback_order = (app->ui.fallback_order == 0) ? 1 : 0;
+        save_preferences_config(app);
+        on_query_edited(app);
+    } else if (row == 3) {
+        // row 3: start inline editing of local music folder path
+        snprintf(app->edit_dir_backup, sizeof(app->edit_dir_backup), "%s", app->ui.music_dir);
+        app->ui.editing_music_dir = true;
+        if (renderer) tui_invalidate(renderer);
+    }
+}
+
+static void sync_audio_progress(NaghmeApp *app) {
+    if (!app || !app->audio) return;
+
+    if (audio_is_loaded(app->audio)) {
+        if (audio_stream_failed(app->audio)) {
+            audio_stop(app->audio);
+            app->ui.now_playing.is_playing = false;
+            snprintf(app->ui.now_playing.source_tag, sizeof(app->ui.now_playing.source_tag), "ERR");
+            return;
+        }
+
+        app->ui.now_playing.is_playing = audio_is_playing(app->audio);
+        app->ui.now_playing.progress = audio_get_progress(app->audio);
+        app->ui.now_playing.elapsed_sec = audio_get_elapsed_sec(app->audio);
+        int dur = audio_get_duration_sec(app->audio);
+        if (dur > 0) {
+            app->ui.now_playing.duration_sec = dur;
+        }
+
+        // only auto-advance if the track actually played at least 3 seconds
+        if (audio_finished_track(app->audio) &&
+            app->ui.now_playing.elapsed_sec >= 3 &&
+            app->search_track_count > 0) {
+            int next_idx = (app->ui.selected_suggestion + 1) % app->search_track_count;
+            app->ui.selected_suggestion = next_idx;
+            start_track(app, &app->search_tracks[next_idx]);
+        }
+    }
+}
+
+int main(void) {
+    if (!plat_term_init()) {
+        fprintf(stderr, "failed to initialize terminal.\n");
+        return 1;
+    }
+
+    TuiRenderer *renderer = tui_create();
+    if (!renderer) {
+        plat_term_shutdown();
+        return 1;
+    }
+
+    NaghmeApp app;
+    memset(&app, 0, sizeof(app));
+
+    app.ui.theme = DEFAULT_THEME;
+    app.ui.view = VIEW_MAIN;
+    app.ui.pref_selected = 0;
+    app.ui.show_art_when_available = true;
+    app.ui.fallback_order = 0;
+
+    // default to system Music folder unless overridden in naghme.cfg via Preferences
+    plat_get_default_music_dir(app.ui.music_dir, sizeof(app.ui.music_dir));
+    load_preferences_config(&app);
+
+    app.audio = audio_create();
+    app.local_lib = lib_create();
+    app.author_track_count = providers_load_author_tracks(
+        app.author_tracks, NAGHME_MAX_SUGGESTIONS);
+
+    rescan_local_library(&app);
+    app.debounce_pending = false;
+
+    if (app.ui.local_track_count > 0 && app.local_lib->count > 0) {
+        start_track(&app, &app.local_lib->tracks[0]);
+        audio_set_paused(app.audio, true);
+        app.ui.now_playing.is_playing = false;
+    } else {
+        snprintf(app.ui.now_playing.title, NAGHME_MAX_STR, "Song title");
+        snprintf(app.ui.now_playing.artist, NAGHME_MAX_STR, "Artists name");
+        snprintf(app.ui.now_playing.source_tag, sizeof(app.ui.now_playing.source_tag), "READY");
+        app.ui.now_playing.progress = 0.0f;
+        app.ui.now_playing.elapsed_sec = 0;
+        app.ui.now_playing.duration_sec = 0;
+    }
+
+    int cols = 80, rows = 24;
+    plat_term_get_size(&cols, &rows);
+    tui_invalidate(renderer);
+    tui_render(renderer, &app.ui, cols, rows);
+
+    bool running = true;
+    while (running) {
+        KeyEvent ev;
+        bool got_key = plat_term_poll_key(&ev, 50);
+
+        if (got_key) {
+            if (ev.code == KEY_RESIZE) {
+                plat_term_get_size(&cols, &rows);
+                tui_invalidate(renderer);
+            } else if (app.ui.view == VIEW_SEARCH) {
+                if (ev.code == KEY_ESC) {
+                    app.debounce_pending = false;
+                    app.ui.view = VIEW_MAIN;
+                    tui_invalidate(renderer);
+                } else if (ev.code == KEY_UP) {
+                    if (app.ui.selected_suggestion > 0) app.ui.selected_suggestion--;
+                } else if (ev.code == KEY_DOWN) {
+                    if (app.ui.selected_suggestion + 1 < app.ui.suggestion_count) {
+                        app.ui.selected_suggestion++;
+                    }
+                } else if (ev.code == KEY_ENTER) {
+                    if (app.ui.selected_suggestion >= 0 &&
+                        app.ui.selected_suggestion < app.search_track_count) {
+                        start_track(&app, &app.search_tracks[app.ui.selected_suggestion]);
+                    }
+                    app.debounce_pending = false;
+                    app.ui.view = VIEW_MAIN;
+                    tui_invalidate(renderer);
+                } else if (ev.code == KEY_CHAR && (ev.ch == '\t' || ev.ch == '/')) {
+                    // expand from quick recommendations to full search list
+                    if (app.ui.search_query[0]) {
+                        app.debounce_pending = false;
+                        launch_bg_search_with_limit(&app, FULL_SEARCH_LIMIT);
+                        sync_suggestions_to_ui(&app);
+                    }
+                } else if (ev.code == KEY_BACKSPACE) {
+                    size_t len = strlen(app.ui.search_query);
+                    if (len > 0) {
+                        app.ui.search_query[len - 1] = '\0';
+                        on_query_edited(&app);
+                    }
+                } else if (ev.code == KEY_CHAR && ev.ch < 128) {
+                    size_t len = strlen(app.ui.search_query);
+                    if (len + 1 < NAGHME_MAX_STR) {
+                        app.ui.search_query[len] = (char)ev.ch;
+                        app.ui.search_query[len + 1] = '\0';
+                        on_query_edited(&app);
+                    }
+                }
+            } else if (app.ui.view == VIEW_PREFERENCES) {
+                if (app.ui.editing_music_dir) {
+                    // inline path editing inside Preferences -> Music Folder
+                    if (ev.code == KEY_ESC) {
+                        snprintf(app.ui.music_dir, sizeof(app.ui.music_dir), "%s", app.edit_dir_backup);
+                        app.ui.editing_music_dir = false;
+                        tui_invalidate(renderer);
+                    } else if (ev.code == KEY_ENTER) {
+                        app.ui.editing_music_dir = false;
+                        rescan_local_library(&app);
+                        save_preferences_config(&app);
+                        tui_invalidate(renderer);
+                    } else if (ev.code == KEY_BACKSPACE) {
+                        size_t len = strlen(app.ui.music_dir);
+                        if (len > 0) {
+                            app.ui.music_dir[len - 1] = '\0';
+                        }
+                    } else if (ev.code == KEY_CHAR && ev.ch < 128) {
+                        size_t len = strlen(app.ui.music_dir);
+                        if (len + 1 < sizeof(app.ui.music_dir)) {
+                            app.ui.music_dir[len] = (char)ev.ch;
+                            app.ui.music_dir[len + 1] = '\0';
+                        }
+                    }
+                } else {
+                    if (ev.code == KEY_ESC) {
+                        app.ui.view = VIEW_MAIN;
+                        tui_invalidate(renderer);
+                    } else if (ev.code == KEY_UP || (ev.code == KEY_CHAR && ev.ch == 'k')) {
+                        if (app.ui.pref_selected > 0) app.ui.pref_selected--;
+                    } else if (ev.code == KEY_DOWN || (ev.code == KEY_CHAR && ev.ch == 'j')) {
+                        if (app.ui.pref_selected < 3) app.ui.pref_selected++;
+                    } else if (ev.code == KEY_ENTER || (ev.code == KEY_CHAR && ev.ch == ' ')) {
+                        activate_preference_row(&app, renderer, app.ui.pref_selected);
+                    } else if (ev.code == KEY_CHAR && ev.ch >= '1' && ev.ch <= '4') {
+                        int idx = (int)(ev.ch - '1');
+                        app.ui.pref_selected = idx;
+                        activate_preference_row(&app, renderer, idx);
+                    }
+                }
+            } else if (app.ui.view == VIEW_AUTHOR) {
+                if (ev.code == KEY_ESC || (ev.code == KEY_CHAR && ev.ch == 'a')) {
+                    app.ui.view = VIEW_MAIN;
+                    tui_invalidate(renderer);
+                } else if (ev.code == KEY_UP || (ev.code == KEY_CHAR && ev.ch == 'k')) {
+                    if (app.author_selected > 0) app.author_selected--;
+                } else if (ev.code == KEY_DOWN || (ev.code == KEY_CHAR && ev.ch == 'j')) {
+                    if (app.author_selected + 1 < app.author_track_count) app.author_selected++;
+                } else if (ev.code == KEY_ENTER) {
+                    if (app.author_selected >= 0 &&
+                        app.author_selected < app.author_track_count) {
+                        start_track(&app, &app.author_tracks[app.author_selected]);
+                    }
+                    app.ui.view = VIEW_MAIN;
+                    tui_invalidate(renderer);
+                }
+            } else {
+                // main view keybindings
+                if (ev.code == KEY_CHAR) {
+                    if (ev.ch == 'q') {
+                        running = false;
+                    } else if (ev.ch == 's') {
+                        app.search_track_count = providers_collect_instant(
+                            app.local_lib, app.ui.search_query,
+                            app.search_tracks, NAGHME_MAX_SUGGESTIONS);
+                        app.ui.selected_suggestion = 0;
+                        sync_suggestions_to_ui(&app);
+                        app.ui.view = VIEW_SEARCH;
+                        tui_invalidate(renderer);
+                    } else if (ev.ch == 'p') {
+                        app.ui.pref_selected = 0;
+                        app.ui.editing_music_dir = false;
+                        app.ui.view = VIEW_PREFERENCES;
+                        tui_invalidate(renderer);
+                    } else if (ev.ch == 'a') {
+                        app.ui.view = VIEW_AUTHOR;
+                        tui_invalidate(renderer);
+                    } else if (ev.ch == 't') {
+                        activate_preference_row(&app, renderer, 0);
+                    } else if (ev.ch == ' ') {
+                        if (app.audio && audio_is_loaded(app.audio)) {
+                            audio_toggle_pause(app.audio);
+                            app.ui.now_playing.is_playing = audio_is_playing(app.audio);
+                        } else {
+                            app.ui.now_playing.is_playing = !app.ui.now_playing.is_playing;
+                        }
+                    } else if (ev.ch == '+' || ev.ch == '=') {
+                        if (app.audio) audio_set_volume(app.audio, audio_get_volume(app.audio) + 0.08f);
+                    } else if (ev.ch == '-' || ev.ch == '_') {
+                        if (app.audio) audio_set_volume(app.audio, audio_get_volume(app.audio) - 0.08f);
+                    }
+                } else if (ev.code == KEY_LEFT) {
+                    if (app.audio && audio_is_loaded(app.audio)) {
+                        audio_seek_delta_sec(app.audio, -5.0f);
+                    } else {
+                        app.ui.now_playing.progress -= 0.05f;
+                        if (app.ui.now_playing.progress < 0.0f) app.ui.now_playing.progress = 0.0f;
+                    }
+                } else if (ev.code == KEY_RIGHT) {
+                    if (app.audio && audio_is_loaded(app.audio)) {
+                        audio_seek_delta_sec(app.audio, 5.0f);
+                    } else {
+                        app.ui.now_playing.progress += 0.05f;
+                        if (app.ui.now_playing.progress > 1.0f) app.ui.now_playing.progress = 1.0f;
+                    }
+                }
+            }
+        }
+
+        poll_background_search(&app);
+        sync_audio_progress(&app);
+        tui_render(renderer, &app.ui, cols, rows);
+    }
+
+    audio_destroy(app.audio);
+    lib_destroy(app.local_lib);
+    tui_destroy(renderer);
+    plat_term_shutdown();
+    return 0;
+}

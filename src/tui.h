@@ -1,11 +1,9 @@
 #ifndef NAGHME_TUI_H
 #define NAGHME_TUI_H
 
-
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include "library.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -15,31 +13,6 @@ extern "C" {
 #define NAGHME_MAX_SUGGESTIONS 16
 #define NAGHME_ART_MAX_ROWS 14
 #define NAGHME_ART_MAX_COLS 32
-#define QUICK_REC_LIMIT 3
-#define FULL_SEARCH_LIMIT 12
-#define SEARCH_DEBOUNCE_MS 450
-#define SEARCH_CACHE_SLOTS 8
-
-typedef struct {
-    char query[NAGHME_MAX_STR];
-    int limit;
-    NaghmeTrack results[NAGHME_MAX_SUGGESTIONS];
-    int count;
-    bool valid;
-} SearchCacheEntry;
-
-typedef struct {
-    NaghmeLibrary *local_lib;
-    char query[NAGHME_MAX_STR];
-    int fallback_order;
-    int limit;
-    NaghmeTrack results[NAGHME_MAX_SUGGESTIONS];
-    int result_count;
-    volatile bool done;
-} BgSearchJob;
-
-
-
 
 typedef enum {
     THEME_OBSIDIAN_NEON_ROSE = 0, // #000000 / #CF0F47 / #FF0B55 / #FFDEDE
@@ -60,6 +33,7 @@ typedef struct {
     int elapsed_sec;
     int duration_sec;
     bool is_playing;
+    bool is_buffering;
     float progress;
 } NaghmeNowPlaying;
 
@@ -87,11 +61,19 @@ typedef struct {
     NaghmeSuggestion suggestions[NAGHME_MAX_SUGGESTIONS];
     int suggestion_count;
     int selected_suggestion;
+    bool search_loading;
+    bool search_results_ready;
+    int spinner_frame;
 
-    // preferences view state (palette, album art, source order, local music folder)
+    // auto-hiding volume hud state
+    float volume;
+    bool show_volume_hud;
+
+    // preferences view state (palette, album art, source order, live recs, music folder)
     int pref_selected;
     bool show_art_when_available;
     int fallback_order;
+    bool live_recommendations;
     char music_dir[512];
     bool editing_music_dir;
     int local_track_count;

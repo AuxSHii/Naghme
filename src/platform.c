@@ -157,6 +157,24 @@
         return false;
     }
 
+    bool plat_supports_unicode(void) {
+        const char *force_ascii = getenv("NAGHME_ASCII");
+        if (force_ascii && force_ascii[0] && strcmp(force_ascii, "0") != 0) {
+            return false;
+        }
+        const char *force_uni = getenv("NAGHME_UNICODE");
+        if (force_uni && force_uni[0] && strcmp(force_uni, "0") != 0) {
+            return true;
+        }
+
+        // Windows Terminal sets WT_SESSION; legacy conhost/cmd typically lacks it
+        // and often runs on a non-UTF-8 OEM code page.
+        if (getenv("WT_SESSION") != NULL && GetConsoleOutputCP() == CP_UTF8) {
+            return true;
+        }
+        return false;
+    }
+
     void plat_write_stdout(const char *buf, size_t len) {
         if (!buf || len == 0) return;
         DWORD written = 0;
@@ -428,6 +446,33 @@
         return false;
     }
 
+    bool plat_supports_unicode(void) {
+        const char *force_ascii = getenv("NAGHME_ASCII");
+        if (force_ascii && force_ascii[0] && strcmp(force_ascii, "0") != 0) {
+            return false;
+        }
+        const char *force_uni = getenv("NAGHME_UNICODE");
+        if (force_uni && force_uni[0] && strcmp(force_uni, "0") != 0) {
+            return true;
+        }
+
+        const char *term = getenv("TERM");
+        if (!term || strcmp(term, "dumb") == 0) {
+            return false;
+        }
+
+        const char *loc = getenv("LC_ALL");
+        if (!loc || !loc[0]) loc = getenv("LC_CTYPE");
+        if (!loc || !loc[0]) loc = getenv("LANG");
+        if (!loc) return false;
+
+        if (strstr(loc, "UTF-8") != NULL || strstr(loc, "utf-8") != NULL ||
+            strstr(loc, "UTF8") != NULL || strstr(loc, "utf8") != NULL) {
+            return true;
+        }
+        return false;
+    }
+
     void plat_write_stdout(const char *buf, size_t len) {
         size_t off = 0;
         while (off < len) {
@@ -489,7 +534,7 @@
         out_buf[total] = '\0';
         return pclose(fp);
     }
-    
+
     void plat_get_exe_dir(char *out_buf, size_t buf_size) {
         if (!out_buf || buf_size == 0) return;
         ssize_t len = readlink("/proc/self/exe", out_buf, buf_size - 1);

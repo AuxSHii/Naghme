@@ -195,6 +195,14 @@ static int utf8_cell_len(const char *s) {
     return len;
 }
 
+static void draw_hline(TuiRenderer *r, int x, int y, int w, const char *glyph,
+                       Rgb fg, Rgb bg, bool bold, bool dim) {
+    const char *seg = (glyph && glyph[0]) ? glyph : "─";
+    for (int col = x; col < x + w; ++col) {
+        put_glyph(r, col, y, seg, fg, bg, bold, dim);
+    }
+}
+
 static void draw_rounded_box(TuiRenderer *r, int x, int y, int w, int h,
                              Rgb border_fg, Rgb bg, bool bold) {
     if (w < 2 || h < 2) return;
@@ -216,7 +224,7 @@ static void draw_rounded_box(TuiRenderer *r, int x, int y, int w, int h,
     }
 }
 
-// draws the signature naghme header + underline
+// original naghme header + underline
 static int draw_naghme_header(TuiRenderer *r, const ThemePalette *pal,
                               int frame_x, int frame_w, int top_y) {
     static const char *banner_wide[3] = {
@@ -243,7 +251,6 @@ static int draw_naghme_header(TuiRenderer *r, const ThemePalette *pal,
         cur_y += 1;
     }
 
-    // accent underline beneath wordmark
     int line_len = title_w + 4;
     if (line_len > frame_w - 8) line_len = frame_w - 8;
     if (line_len < 8) line_len = 8;
@@ -253,7 +260,6 @@ static int draw_naghme_header(TuiRenderer *r, const ThemePalette *pal,
     }
     cur_y += 1;
 
-    // top-right shortcut legend
     if (frame_w >= 68) {
         int menu_x = frame_x + frame_w - 24;
         int menu_y = top_y;
@@ -266,6 +272,42 @@ static int draw_naghme_header(TuiRenderer *r, const ThemePalette *pal,
     }
 
     return cur_y;
+}
+
+static void draw_volume_hud(TuiRenderer *r, const ThemePalette *pal,
+                            const NaghmeUiState *state,
+                            int frame_x, int frame_w, int hud_y) {
+    if (!state->show_volume_hud) return;
+
+    int pct = (int)(state->volume * 100.0f + 0.5f);
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+
+    int bar_slots = 16;
+    int filled = (pct * bar_slots + 50) / 100;
+    if (filled > bar_slots) filled = bar_slots;
+
+    int hud_w = 34;
+    if (hud_w > frame_w - 4) hud_w = frame_w - 4;
+    if (hud_w < 20) return;
+    int hud_x = frame_x + (frame_w - hud_w) / 2;
+
+    draw_rounded_box(r, hud_x, hud_y, hud_w, 3, pal->primary, pal->bg, true);
+    put_utf8_str(r, hud_x + 2, hud_y + 1, "VOL", pal->primary, pal->bg, true, false, 4);
+
+    int bx = hud_x + 6;
+    int max_bx = hud_x + hud_w - 6;
+    for (int i = 0; i < bar_slots && bx + i < max_bx; ++i) {
+        if (i < filled) {
+            put_glyph(r, bx + i, hud_y + 1, "━", pal->primary, pal->bg, true, false);
+        } else {
+            put_glyph(r, bx + i, hud_y + 1, "─", pal->border, pal->bg, false, true);
+        }
+    }
+
+    char pct_str[12];
+    snprintf(pct_str, sizeof(pct_str), "%3d%%", pct);
+    put_utf8_str(r, hud_x + hud_w - 6, hud_y + 1, pct_str, pal->text, pal->bg, true, false, 5);
 }
 
 static void draw_player_bar(TuiRenderer *r, const ThemePalette *pal,
@@ -287,6 +329,15 @@ static void draw_player_bar(TuiRenderer *r, const ThemePalette *pal,
 
     put_utf8_str(r, block_x, title_y, title,
                  pal->text, pal->bg, true, false, bar_w);
+    if (np && np->is_buffering) {
+        const char *buf_tag = "BUFFERING...";
+        int blen = utf8_cell_len(buf_tag);
+        int bx = block_x + bar_w - blen;
+        if (bx > block_x + utf8_cell_len(title) + 2) {
+            put_utf8_str(r, bx, title_y, buf_tag, pal->primary, pal->bg, true, false, blen);
+        }
+    }
+
     put_utf8_str(r, block_x, artist_y, artist,
                  pal->muted, pal->bg, false, false, bar_w);
 
@@ -360,74 +411,53 @@ static void draw_center_album_art(TuiRenderer *r, const ThemePalette *pal,
 
 static void draw_search_view(TuiRenderer *r, const ThemePalette *pal,
                              const NaghmeUiState *state,
-                             int frame_x, int frame_w, int start_y, int frame_bottom) {
-    int box_w = frame_w / 2;
-    if (box_w < 26) box_w = 26;
-    if (box_w > frame_w - 8) box_w = frame_w - 8;
+                             int frame_x, int frame_w, int start_y, int max_y) {
+    int box_w = frame_w - 14;
+    if (box_w < 32) box_w = frame_w - 4;
+    if (box_w < 16) box_w = 16;
     int box_x = frame_x + (frame_w - box_w) / 2;
-    int input_y = start_y + 1;
+    int y = start_y + 1;
 
-    if (input_y + 4 >= frame_bottom) return;
+    static const char *spin_frames[] = { "|", "/", "-", "\\" };
+    const char *spin = spin_frames[state->spinner_frame & 3];
 
-    draw_rounded_box(r, box_x, input_y, box_w, 3, pal->primary, pal->bg, true);
-    put_utf8_str(r, box_x + 2, input_y + 1, "⌕", pal->primary, pal->bg, true, false, 1);
-
-    const char *q_disp = state->search_query[0] ? state->search_query : "SongName";
-    bool is_placeholder = (state->search_query[0] == '\0');
-    int q_drawn = put_utf8_str(r, box_x + 4, input_y + 1, q_disp,
-                               is_placeholder ? pal->muted : pal->text,
-                               pal->bg, !is_placeholder, is_placeholder, box_w - 6);
-
-    if (box_x + 4 + q_drawn < box_x + box_w - 1) {
-        put_utf8_str(r, box_x + 4 + q_drawn, input_y + 1, "▏",
-                     pal->primary, pal->bg, true, false, 1);
+    draw_rounded_box(r, box_x, y, box_w, 3, pal->primary, pal->bg, false);
+    char qline[NAGHME_MAX_STR + 64];
+    if (state->search_loading) {
+        snprintf(qline, sizeof(qline), "> %s_   [%s searching...]",
+                 state->search_query[0] ? state->search_query : "", spin);
+    } else if (state->search_query[0]) {
+        const char *hint = state->search_results_ready
+                         ? "[Up/Down: pick | Enter: play]"
+                         : "[Enter: search]";
+        snprintf(qline, sizeof(qline), "> %s_   %s", state->search_query, hint);
+    } else {
+        snprintf(qline, sizeof(qline), "> Type song name & press Enter...");
     }
+    put_utf8_str(r, box_x + 2, y + 1, qline,
+                 state->search_query[0] ? pal->text : pal->muted,
+                 pal->bg, true, false, box_w - 4);
 
-    int list_y = input_y + 3;
-    int max_rows_avail = frame_bottom - list_y - 2;
-    int visible_count = state->suggestion_count;
-    if (visible_count <= 0) visible_count = 3;
-    int max_cards = max_rows_avail / 2;
-    if (max_cards < 1) return;
-    if (visible_count > max_cards) visible_count = max_cards;
-    if (visible_count > NAGHME_MAX_SUGGESTIONS) visible_count = NAGHME_MAX_SUGGESTIONS;
+    int list_y = y + 3;
+    int avail_rows = max_y - list_y - 1;
+    int show_n = state->suggestion_count;
+    if (show_n > avail_rows / 2) show_n = avail_rows / 2;
+    if (show_n < 0) show_n = 0;
 
-    for (int i = 0; i < visible_count; ++i) {
-        int cy = list_y + i * 2;
-        if (cy + 2 >= frame_bottom) break;
-
+    for (int i = 0; i < show_n; ++i) {
         bool selected = (i == state->selected_suggestion);
-        Rgb card_border = selected ? pal->primary : pal->border;
-        Rgb card_fg = selected ? pal->text : pal->soft_fg;
+        int item_y = list_y + i * 2;
+        if (item_y + 2 > max_y) break;
 
-        put_glyph(r, box_x, cy, selected ? "╭" : "├", card_border, pal->bg, selected, false);
-        put_glyph(r, box_x + box_w - 1, cy, selected ? "╮" : "┤", card_border, pal->bg, selected, false);
-        for (int col = box_x + 1; col < box_x + box_w - 1; ++col) {
-            put_glyph(r, col, cy, "─", card_border, pal->bg, selected, false);
-        }
-
-        put_glyph(r, box_x, cy + 1, "│", card_border, pal->bg, selected, false);
-        put_glyph(r, box_x + box_w - 1, cy + 1, "│", card_border, pal->bg, selected, false);
-
-        char fallback_label[64];
-        const char *label = fallback_label;
-        if (state->suggestion_count > 0 && state->suggestions[i].title[0]) {
-            label = state->suggestions[i].title;
+        if (selected) {
+            draw_rounded_box(r, box_x, item_y, box_w, 3, pal->primary, pal->bg, false);
+            put_utf8_str(r, box_x + 2, item_y + 1, "▸", pal->primary, pal->bg, true, false, 2);
+            put_utf8_str(r, box_x + 4, item_y + 1, state->suggestions[i].title,
+                         pal->text, pal->bg, true, false, box_w - 6);
         } else {
-            snprintf(fallback_label, sizeof(fallback_label), "Suggestion-%d", i + 1);
-        }
-
-        put_utf8_str(r, box_x + 2, cy + 1, selected ? "▸" : " ",
-                     pal->primary, pal->bg, true, false, 1);
-        put_utf8_str(r, box_x + 4, cy + 1, label,
-                     card_fg, pal->bg, selected, false, box_w - 6);
-
-        if (i == visible_count - 1) {
-            put_glyph(r, box_x, cy + 2, "╰", card_border, pal->bg, selected, false);
-            put_glyph(r, box_x + box_w - 1, cy + 2, "╯", card_border, pal->bg, selected, false);
-            for (int col = box_x + 1; col < box_x + box_w - 1; ++col) {
-                put_glyph(r, col, cy + 2, "─", card_border, pal->bg, selected, false);
-            }
+            draw_hline(r, box_x, item_y, box_w, "─", pal->border, pal->bg, true, false);
+            put_utf8_str(r, box_x + 4, item_y + 1, state->suggestions[i].title,
+                         pal->soft_fg, pal->bg, false, false, box_w - 6);
         }
     }
 }
@@ -441,7 +471,7 @@ static void draw_preferences_view(TuiRenderer *r, const ThemePalette *pal,
     int box_x = frame_x + (frame_w - box_w) / 2;
     int y = start_y + 1;
 
-    draw_rounded_box(r, box_x, y, box_w, 10, pal->primary, pal->bg, false);
+    draw_rounded_box(r, box_x, y, box_w, 11, pal->primary, pal->bg, false);
 
     const char *header_hint = state->editing_music_dir
                             ? "Preferences  [Type folder path | Enter: save & scan | Esc: cancel]"
@@ -456,32 +486,36 @@ static void draw_preferences_view(TuiRenderer *r, const ThemePalette *pal,
     const char *fb_pref = (state->fallback_order == 0)
                         ? "Local -> YouTube -> Archive"
                         : "Local -> Archive";
+    const char *rec_pref = state->live_recommendations
+                         ? "On (auto-suggest while typing)"
+                         : "Off (press Enter to search)";
 
-    char rows[4][640];
+    char rows[5][640];
     snprintf(rows[0], sizeof(rows[0]), "Color Palette : %s", theme_name);
     snprintf(rows[1], sizeof(rows[1]), "Album Art     : %s", art_pref);
     snprintf(rows[2], sizeof(rows[2]), "Source Order  : %s", fb_pref);
+    snprintf(rows[3], sizeof(rows[3]), "Live Recs     : %s", rec_pref);
 
     if (state->editing_music_dir) {
-        snprintf(rows[3], sizeof(rows[3]), "Music Folder  : [ %s▏ ]",
+        snprintf(rows[4], sizeof(rows[4]), "Music Folder  : [ %s_ ]",
                  state->music_dir[0] ? state->music_dir : "");
     } else {
-        snprintf(rows[3], sizeof(rows[3]), "Music Folder  : %s (%d tracks)",
+        snprintf(rows[4], sizeof(rows[4]), "Music Folder  : %s (%d tracks)",
                  state->music_dir[0] ? state->music_dir : "(not set)",
                  state->local_track_count);
     }
 
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 5; ++i) {
         bool sel = (state->pref_selected == i);
-        Rgb row_fg = sel ? (i == 3 && state->editing_music_dir ? pal->primary : pal->text) : pal->muted;
+        Rgb row_fg = sel ? (i == 4 && state->editing_music_dir ? pal->primary : pal->text) : pal->muted;
         put_utf8_str(r, box_x + 3, y + 3 + i, sel ? "▸ " : "  ",
                      pal->primary, pal->bg, true, false, 2);
         put_utf8_str(r, box_x + 5, y + 3 + i, rows[i],
                      row_fg, pal->bg, sel, !sel, box_w - 7);
     }
 
-    put_utf8_str(r, box_x + 3, y + 8,
-                 "Tip: Press Enter on Music Folder to type or paste any local folder path.",
+    put_utf8_str(r, box_x + 3, y + 9,
+                 "Tip: Keep Live Recs Off for instant typing, then press Enter to search.",
                  pal->muted, pal->bg, false, true, box_w - 6);
 }
 
@@ -539,7 +573,7 @@ static void flush_diff(TuiRenderer *r, Rgb bg) {
                 has_prev_bg = true;
             }
 
-            if (!has_prev_fg || prev_fg.r != b->fg.r || prev_fg.g != b->fg.g || prev_fg.b != b->fg.b) {
+            if (!has_prev_fg || prev_fg.r != b->fg.r || prev_fg.g != b->fg.g || prev_bg.b != b->fg.b) {
                 n = snprintf(r->out_buf + pos, cap - pos, "\x1b[38;2;%u;%u;%um",
                              b->fg.r, b->fg.g, b->fg.b);
                 if (n > 0) pos += (size_t)n;
@@ -600,9 +634,10 @@ void tui_render(TuiRenderer *r, const NaghmeUiState *state, int cols, int rows) 
     } else if (state->view == VIEW_AUTHOR) {
         draw_author_view(r, pal, fx, fw, header_end_y);
     } else {
+        draw_volume_hud(r, pal, state, fx, fw, header_end_y + 1);
         if (state->show_art_when_available && state->album_art.has_art) {
             draw_center_album_art(r, pal, &state->album_art, fx, fw,
-                                  header_end_y + 1, player_bottom_y - 4);
+                                  header_end_y + 4, player_bottom_y - 4);
         }
         draw_player_bar(r, pal, &state->now_playing, fx, fw, player_bottom_y);
     }

@@ -44,6 +44,9 @@ struct AudioEngine {
     volatile uint64_t stream_frames_played;
     int stream_duration_sec;
 
+    char stream_ffmpeg_cmd[640];
+    char stream_direct_url[2048];
+
     FILE *pipe_fp;
 #if defined(_WIN32)
     HANDLE pipe_thread;
@@ -214,6 +217,8 @@ void audio_destroy(AudioEngine *eng) {
 void audio_stop(AudioEngine *eng) {
     if (!eng) return;
     stop_stream_internal(eng);
+    eng->stream_ffmpeg_cmd[0] = '\0';
+    eng->stream_direct_url[0] = '\0';
     if (eng->sound_loaded) {
         ma_sound_stop(&eng->sound);
         ma_sound_uninit(&eng->sound);
@@ -241,10 +246,11 @@ bool audio_play_file(AudioEngine *eng, const char *filepath) {
     return true;
 }
 
-bool audio_play_stream_cmd(AudioEngine *eng, const char *pipe_cmd, int expected_duration_sec) {
+static bool start_stream_pipe(AudioEngine *eng, const char *pipe_cmd,
+                              int start_sec, int expected_duration_sec) {
     if (!eng || !pipe_cmd || !pipe_cmd[0]) return false;
 
-    audio_stop(eng);
+    stop_stream_internal(eng);
 
     eng->pipe_fp = plat_popen_read_bin(pipe_cmd);
     if (!eng->pipe_fp) return false;
@@ -255,7 +261,9 @@ bool audio_play_stream_cmd(AudioEngine *eng, const char *pipe_cmd, int expected_
     eng->stream_had_audio = false;
     eng->ring_read = 0;
     eng->ring_write = 0;
-    eng->stream_frames_played = 0;
+    eng->stream_frames_played = (start_sec > 0)
+                                ? ((uint64_t)start_sec * (uint64_t)STREAM_SAMPLE_RATE)
+                                : 0;
     eng->stream_duration_sec = expected_duration_sec;
     eng->stream_mode = true;
 
@@ -292,6 +300,50 @@ bool audio_play_stream_cmd(AudioEngine *eng, const char *pipe_cmd, int expected_
     }
 
     return true;
+}
+
+bool audio_play_stream_cmd(AudioEngine *eng, const char *pipe_cmd, int expected_duration_sec) {
+    if (!eng || !pipe_cmd || !pipe_cmd[0]) return false;
+    audio_stop(eng);
+    return start_stream_pipe(eng, pipe_cmd, 0, expected_duration_sec);
+}
+
+bool audio_play_stream_url(AudioEngine *eng, const char *ffmpeg_cmd,
+                           const char *direct_url, int start_sec,
+                           int expected_duration_sec) {
+    if (!eng || !ffmpeg_cmd || !ffmpeg_cmd[0] || !direct_url || !direct_url[0]) {
+        return false;
+    }
+    if (start_sec < 0) start_sec = 0;
+
+    audio_stop(eng);
+    snprintf(eng->stream_ffmpeg_cmd, sizeof(eng->stream_ffmpeg_cmd), "%s", ffmpeg_cmd);
+    snprintf(eng->stream_direct_url, sizeof(eng->stream_direct_url), "%s", direct_url);
+
+    char pipe_cmd[3072];
+    if (start_sec > 0) {
+#if defined(_WIN32)
+        snprintf(pipe_cmd, sizeof(pipe_cmd),
+                 "\"%s -v quiet -ss %d -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 2 -i \"%s\" -f s16le -ac 2 -ar 44100 pipe:1 2>nul\"",
+                 eng->stream_ffmpeg_cmd, start_sec, eng->stream_direct_url);
+#else
+        snprintf(pipe_cmd, sizeof(pipe_cmd),
+                 "%s -v quiet -ss %d -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 2 -i \"%s\" -f s16le -ac 2 -ar 44100 pipe:1 2>/dev/null",
+                 eng->stream_ffmpeg_cmd, start_sec, eng->stream_direct_url);
+#endif
+    } else {
+#if defined(_WIN32)
+        snprintf(pipe_cmd, sizeof(pipe_cmd),
+                 "\"%s -v quiet -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 2 -i \"%s\" -f s16le -ac 2 -ar 44100 pipe:1 2>nul\"",
+                 eng->stream_ffmpeg_cmd, eng->stream_direct_url);
+#else
+        snprintf(pipe_cmd, sizeof(pipe_cmd),
+                 "%s -v quiet -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 2 -i \"%s\" -f s16le -ac 2 -ar 44100 pipe:1 2>/dev/null",
+                 eng->stream_ffmpeg_cmd, eng->stream_direct_url);
+#endif
+    }
+
+    return start_stream_pipe(eng, pipe_cmd, start_sec, expected_duration_sec);
 }
 
 void audio_toggle_pause(AudioEngine *eng) {
@@ -331,6 +383,12 @@ bool audio_is_loaded(AudioEngine *eng) {
     return eng->stream_mode || eng->sound_loaded;
 }
 
+bool audio_is_buffering(AudioEngine *eng) {
+    if (!eng || !eng->stream_mode || eng->stream_paused) return false;
+    size_t threshold = (size_t)(STREAM_SAMPLE_RATE * STREAM_FRAME_BYTES) / 4; // 0.25s
+    return !eng->stream_eof && ring_available_read(eng) < threshold;
+}
+
 bool audio_finished_track(AudioEngine *eng) {
     if (!eng) return false;
     if (eng->stream_mode) {
@@ -360,7 +418,26 @@ bool audio_seek_ratio(AudioEngine *eng, float ratio) {
 }
 
 bool audio_seek_delta_sec(AudioEngine *eng, float delta_sec) {
-    if (!eng || eng->stream_mode || !eng->sound_loaded) return false;
+    if (!eng) return false;
+
+    if (eng->stream_mode) {
+        if (!eng->stream_ffmpeg_cmd[0] || !eng->stream_direct_url[0]) return false;
+        int cur_sec = audio_get_elapsed_sec(eng);
+        int target_sec = cur_sec + (int)delta_sec;
+        if (target_sec < 0) target_sec = 0;
+        if (eng->stream_duration_sec > 0 && target_sec > eng->stream_duration_sec - 2) {
+            target_sec = eng->stream_duration_sec - 2;
+            if (target_sec < 0) target_sec = 0;
+        }
+        char saved_ffmpeg[640];
+        char saved_url[2048];
+        int saved_dur = eng->stream_duration_sec;
+        snprintf(saved_ffmpeg, sizeof(saved_ffmpeg), "%s", eng->stream_ffmpeg_cmd);
+        snprintf(saved_url, sizeof(saved_url), "%s", eng->stream_direct_url);
+        return audio_play_stream_url(eng, saved_ffmpeg, saved_url, target_sec, saved_dur);
+    }
+
+    if (!eng->sound_loaded) return false;
     float cur = 0.0f, len = 0.0f;
     if (ma_sound_get_cursor_in_seconds(&eng->sound, &cur) != MA_SUCCESS) return false;
     if (ma_sound_get_length_in_seconds(&eng->sound, &len) != MA_SUCCESS || len <= 0.0f) return false;

@@ -220,24 +220,20 @@ int providers_collect_all_sources(const NaghmeLibrary *local_lib,
 
 
 
-
-
-
-
-
 int providers_collect_instant(const NaghmeLibrary *local_lib,
                               const char *query,
                               NaghmeTrack *out_results,
                               int max_results) {
     if (!out_results || max_results <= 0) return 0;
-    int count = add_local_matches(local_lib, query, out_results, 0, max_results);
-
-    // always keep recommendations populated so the list is never blank while online search runs
-    if (count == 0) {
-        count = providers_load_author_tracks(out_results, max_results);
-    }
-    return count;
+    // only return local matches during search; author's music ('a') stays in its own view
+    return add_local_matches(local_lib, query, out_results, 0, max_results);
 }
+
+
+
+
+
+
 
 bool providers_prepare_playback(const NaghmeTrack *track,
                                 char *out_target,

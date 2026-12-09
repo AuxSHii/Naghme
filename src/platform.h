@@ -37,6 +37,7 @@ bool plat_term_init(void);
 void plat_term_shutdown(void);
 void plat_term_get_size(int *out_cols, int *out_rows);
 bool plat_term_poll_key(KeyEvent *out_event, int timeout_ms);
+bool plat_supports_unicode(void);
 
 // output helpers 
 void plat_write_stdout(const char *buf, size_t len);
@@ -64,10 +65,8 @@ bool plat_resolve_tool(const char *tool_name, char *out_cmd, size_t cap);
 FILE *plat_popen_read_bin(const char *cmd);
 int plat_pclose_bin(FILE *fp);
 
-
-
 #ifdef __cplusplus
 }
 #endif
 
-#endif  //platform_h block ends
+#endif // platform_h block ends
