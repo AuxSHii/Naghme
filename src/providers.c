@@ -104,7 +104,6 @@ static int add_local_matches(const NaghmeLibrary *local_lib, const char *query,
     }
     return count;
 }
-
 static int add_youtube_results(const char *query, int limit,
                                NaghmeTrack *out_results,
                                int count, int max_results) {
@@ -114,9 +113,7 @@ static int add_youtube_results(const char *query, int limit,
 
     if (limit <= 0) limit = 3;
     if (limit > 16) limit = 16;
-    if (count + limit > max_results) {
-        limit = max_results - count;
-    }
+    if (count + limit > max_results) limit = max_results - count;
     if (limit <= 0) return count;
 
     char safe_q[256];
@@ -128,67 +125,69 @@ static int add_youtube_results(const char *query, int limit,
     }
     safe_q[k] = '\0';
 
+    // lightweight --print tab-separated output avoids heavy json serialization
     char cmd[1280];
 #if defined(_WIN32)
     snprintf(cmd, sizeof(cmd),
-             "\"%s --no-warnings --flat-playlist -j \"ytsearch%d:%s\" 2>nul\"",
+             "\"%s --no-config --no-check-certificates --no-warnings --flat-playlist "
+             "--print \"%%(title)s\t%%(channel)s\t%%(id)s\t%%(duration)s\" "
+             "\"ytsearch%d:%s\" 2>nul\"",
              g_ytdlp_cmd, limit, safe_q);
 #else
     snprintf(cmd, sizeof(cmd),
-             "%s --no-warnings --flat-playlist -j \"ytsearch%d:%s\" 2>/dev/null",
+             "%s --no-config --no-check-certificates --no-warnings --flat-playlist "
+             "--print \"%%(title)s\t%%(channel)s\t%%(id)s\t%%(duration)s\" "
+             "\"ytsearch%d:%s\" 2>/dev/null",
              g_ytdlp_cmd, limit, safe_q);
 #endif
 
-    const size_t cap = 524288;
+    const size_t cap = 65536;
     char *raw = (char *)malloc(cap);
     if (!raw) return count;
 
     int rc = plat_run_capture(cmd, raw, cap);
-    if ((rc == 0 || raw[0] == '{') && raw[0]) {
+    if (rc == 0 && raw[0]) {
         char *cursor = raw;
         while (*cursor && count < max_results) {
             char *nl = strchr(cursor, '\n');
             if (nl) *nl = '\0';
 
-            sanitize_line(cursor);
-            if (cursor[0] == '{') {
-                char title[NAGHME_META_MAX] = {0};
-                char uploader[NAGHME_META_MAX] = {0};
-                char url[NAGHME_PATH_MAX] = {0};
-                char id[128] = {0};
+            size_t len = strlen(cursor);
+            while (len > 0 && (cursor[len - 1] == '\r' || cursor[len - 1] == ' ')) {
+                cursor[--len] = '\0';
+            }
 
-                extract_json_str(cursor, "title", title, sizeof(title));
-                extract_json_str(cursor, "uploader", uploader, sizeof(uploader));
-                if (!uploader[0]) {
-                    extract_json_str(cursor, "channel", uploader, sizeof(uploader));
-                }
-                extract_json_str(cursor, "url", url, sizeof(url));
-                if (!url[0]) {
-                    extract_json_str(cursor, "webpage_url", url, sizeof(url));
-                }
-                extract_json_str(cursor, "id", id, sizeof(id));
-                int dur = extract_json_int(cursor, "duration");
+            if (cursor[0]) {
+                char *t1 = strchr(cursor, '\t');
+                char *t2 = t1 ? strchr(t1 + 1, '\t') : NULL;
+                char *t3 = t2 ? strchr(t2 + 1, '\t') : NULL;
 
-                if (!url[0] && id[0]) {
-                    snprintf(url, sizeof(url), "https://www.youtube.com/watch?v=%s", id);
-                }
-                if (!uploader[0]) {
-                    snprintf(uploader, sizeof(uploader), "YouTube Music");
-                }
+                if (t1 && t2) {
+                    *t1 = '\0';
+                    *t2 = '\0';
+                    if (t3) *t3 = '\0';
 
-                sanitize_line(title);
-                sanitize_line(uploader);
+                    const char *title = cursor;
+                    const char *uploader = (t1[1] && strcmp(t1 + 1, "NA") != 0)
+                                         ? (t1 + 1) : "YouTube Music";
+                    const char *id = t2 + 1;
+                    int dur = (t3 && t3[1] && strcmp(t3 + 1, "NA") != 0) ? atoi(t3 + 1) : 0;
 
-                if (title[0] && url[0] &&
-                    !already_present(out_results, count, title, url)) {
-                    NaghmeTrack t;
-                    memset(&t, 0, sizeof(t));
-                    snprintf(t.title, sizeof(t.title), "%s", title);
-                    snprintf(t.artist, sizeof(t.artist), "%s", uploader);
-                    snprintf(t.locator, sizeof(t.locator), "%s", url);
-                    t.source = TRACK_SOURCE_YOUTUBE;
-                    t.duration_sec = dur;
-                    out_results[count++] = t;
+                    if (title[0] && id[0] && strcmp(id, "NA") != 0) {
+                        char url[NAGHME_PATH_MAX];
+                        snprintf(url, sizeof(url), "https://www.youtube.com/watch?v=%s", id);
+
+                        if (!already_present(out_results, count, title, url)) {
+                            NaghmeTrack t;
+                            memset(&t, 0, sizeof(t));
+                            snprintf(t.title, sizeof(t.title), "%s", title);
+                            snprintf(t.artist, sizeof(t.artist), "%s", uploader);
+                            snprintf(t.locator, sizeof(t.locator), "%s", url);
+                            t.source = TRACK_SOURCE_YOUTUBE;
+                            t.duration_sec = dur;
+                            out_results[count++] = t;
+                        }
+                    }
                 }
             }
 
@@ -199,6 +198,14 @@ static int add_youtube_results(const char *query, int limit,
 
     free(raw);
     return count;
+}
+
+int providers_collect_instant(const NaghmeLibrary *local_lib,
+                              const char *query,
+                              NaghmeTrack *out_results,
+                              int max_results) {
+    if (!out_results || max_results <= 0) return 0;
+    return add_local_matches(local_lib, query, out_results, 0, max_results);
 }
 
 int providers_collect_all_sources(const NaghmeLibrary *local_lib,
@@ -217,19 +224,66 @@ int providers_collect_all_sources(const NaghmeLibrary *local_lib,
     return count;
 }
 
+bool providers_resolve_stream(const NaghmeTrack *track,
+                              char *out_ffmpeg_cmd,
+                              int ffmpeg_cap,
+                              char *out_direct_url,
+                              int url_cap) {
+    if (!track || !out_ffmpeg_cmd || ffmpeg_cap <= 0 || !out_direct_url || url_cap <= 0) {
+        return false;
+    }
+    out_ffmpeg_cmd[0] = '\0';
+    out_direct_url[0] = '\0';
 
+    if (!track->locator[0] || track->source == TRACK_SOURCE_LOCAL) {
+        return false;
+    }
 
+    ensure_tools_resolved();
+    if (!g_ffmpeg_cmd[0]) return false;
 
-int providers_collect_instant(const NaghmeLibrary *local_lib,
-                              const char *query,
-                              NaghmeTrack *out_results,
-                              int max_results) {
-    if (!out_results || max_results <= 0) return 0;
-    // only return local matches during search; author's music ('a') stays in its own view
-    return add_local_matches(local_lib, query, out_results, 0, max_results);
+    snprintf(out_ffmpeg_cmd, (size_t)ffmpeg_cap, "%s", g_ffmpeg_cmd);
+
+    // if it needs yt-dlp resolution (youtube watch url or non-direct media url)
+    bool is_yt = (strstr(track->locator, "youtube.com/") != NULL ||
+                  strstr(track->locator, "youtu.be/") != NULL ||
+                  track->source == TRACK_SOURCE_YOUTUBE);
+
+    if (is_yt) {
+        if (!g_ytdlp_cmd[0]) return false;
+        char url_cmd[1280];
+        char direct_url[2048] = {0};
+#if defined(_WIN32)
+        snprintf(url_cmd, sizeof(url_cmd),
+                 "\"%s --no-config --no-check-certificates --no-warnings --no-playlist "
+                 "-f \"bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best\" -g \"%s\" 2>nul\"",
+                 g_ytdlp_cmd, track->locator);
+#else
+        snprintf(url_cmd, sizeof(url_cmd),
+                 "%s --no-config --no-check-certificates --no-warnings --no-playlist "
+                 "-f \"bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best\" -g \"%s\" 2>/dev/null",
+                 g_ytdlp_cmd, track->locator);
+#endif
+        if (plat_run_capture(url_cmd, direct_url, sizeof(direct_url)) == 0 && direct_url[0]) {
+            char *nl = strpbrk(direct_url, "\r\n");
+            if (nl) *nl = '\0';
+            sanitize_line(direct_url);
+            if (strncmp(direct_url, "http", 4) == 0) {
+                snprintf(out_direct_url, (size_t)url_cap, "%s", direct_url);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    if (strncmp(track->locator, "http://", 7) == 0 ||
+        strncmp(track->locator, "https://", 8) == 0) {
+        snprintf(out_direct_url, (size_t)url_cap, "%s", track->locator);
+        return true;
+    }
+
+    return false;
 }
-
-
 
 
 

@@ -19,9 +19,10 @@
 #define DEFAULT_THEME THEME_OBSIDIAN_NEON_ROSE
 
 #define QUICK_REC_LIMIT     3
-#define FULL_SEARCH_LIMIT  12
+#define FULL_SEARCH_LIMIT  10
 #define SEARCH_DEBOUNCE_MS  450
 #define SEARCH_CACHE_SLOTS   8
+#define URL_CACHE_SLOTS     12
 
 typedef struct {
     char query[NAGHME_MAX_STR];
@@ -30,6 +31,14 @@ typedef struct {
     int count;
     bool valid;
 } SearchCacheEntry;
+
+typedef struct {
+    char locator[NAGHME_PATH_MAX];
+    char ffmpeg_cmd[640];
+    char direct_url[2048];
+    uint64_t expires_ms;
+    bool valid;
+} UrlCacheEntry;
 
 typedef struct {
     NaghmeLibrary *local_lib;
@@ -41,7 +50,14 @@ typedef struct {
     volatile bool done;
 } BgSearchJob;
 
-
+typedef struct {
+    NaghmeTrack track;
+    uint32_t seq;
+    char ffmpeg_cmd[640];
+    char direct_url[2048];
+    bool ok;
+    volatile bool done;
+} BgPlayJob;
 
 typedef struct {
     NaghmeUiState ui;
@@ -68,6 +84,17 @@ typedef struct {
     uint64_t debounce_due_ms;
     bool bg_inflight;
     BgSearchJob bg_job;
+
+    // async stream url resolver & cache
+    UrlCacheEntry url_cache[URL_CACHE_SLOTS];
+    int url_cache_next;
+    uint32_t play_seq;
+    bool play_resolving;
+    BgPlayJob play_job;
+
+    // auto-hiding volume hud timer & spinner tick
+    uint64_t volume_hud_until_ms;
+    uint64_t last_spinner_ms;
 } NaghmeApp;
 
 static const SearchCacheEntry *find_cached_search(const NaghmeApp *app, const char *query, int limit) {
@@ -100,6 +127,33 @@ static void store_cached_search(NaghmeApp *app, const char *query, int limit,
     c->valid = true;
 }
 
+static const UrlCacheEntry *find_cached_url(const NaghmeApp *app, const char *locator) {
+    if (!app || !locator || !locator[0]) return NULL;
+    uint64_t now = plat_now_ms();
+    for (int i = 0; i < URL_CACHE_SLOTS; ++i) {
+        const UrlCacheEntry *u = &app->url_cache[i];
+        if (u->valid && u->expires_ms > now && strcmp(u->locator, locator) == 0) {
+            return u;
+        }
+    }
+    return NULL;
+}
+
+static void store_cached_url(NaghmeApp *app, const char *locator,
+                             const char *ffmpeg_cmd, const char *direct_url) {
+    if (!app || !locator || !locator[0] || !ffmpeg_cmd || !direct_url) return;
+    int slot = app->url_cache_next % URL_CACHE_SLOTS;
+    app->url_cache_next = (app->url_cache_next + 1) % URL_CACHE_SLOTS;
+
+    UrlCacheEntry *u = &app->url_cache[slot];
+    memset(u, 0, sizeof(*u));
+    snprintf(u->locator, sizeof(u->locator), "%s", locator);
+    snprintf(u->ffmpeg_cmd, sizeof(u->ffmpeg_cmd), "%s", ffmpeg_cmd);
+    snprintf(u->direct_url, sizeof(u->direct_url), "%s", direct_url);
+    u->expires_ms = plat_now_ms() + (25ULL * 60ULL * 1000ULL); // 25 min
+    u->valid = true;
+}
+
 #if defined(_WIN32)
 static DWORD WINAPI bg_search_worker(LPVOID param) {
     BgSearchJob *job = (BgSearchJob *)param;
@@ -111,6 +165,20 @@ static DWORD WINAPI bg_search_worker(LPVOID param) {
             job->limit,
             job->results,
             NAGHME_MAX_SUGGESTIONS);
+        job->done = true;
+    }
+    return 0;
+}
+
+static DWORD WINAPI bg_play_worker(LPVOID param) {
+    BgPlayJob *job = (BgPlayJob *)param;
+    if (job) {
+        job->ok = providers_resolve_stream(
+            &job->track,
+            job->ffmpeg_cmd,
+            sizeof(job->ffmpeg_cmd),
+            job->direct_url,
+            sizeof(job->direct_url));
         job->done = true;
     }
     return 0;
@@ -130,62 +198,21 @@ static void *bg_search_worker(void *param) {
     }
     return NULL;
 }
-#endif
 
-static void launch_bg_search_with_limit(NaghmeApp *app, int limit) {
-    if (!app || app->bg_inflight || !app->ui.search_query[0]) return;
-
-    const SearchCacheEntry *cached = find_cached_search(app, app->ui.search_query, limit);
-    if (cached && cached->count > 0) {
-        for (int i = 0; i < cached->count; ++i) {
-            app->search_tracks[i] = cached->results[i];
-        }
-        app->search_track_count = cached->count;
-        app->ui.selected_suggestion = 0;
-        app->ui.search_loading = false;
-        app->ui.search_results_ready = true;
-        // sync_suggestions_to_ui is called right below
-        app->ui.suggestion_count = app->search_track_count;
-        for (int i = 0; i < app->search_track_count && i < NAGHME_MAX_SUGGESTIONS; ++i) {
-            const NaghmeTrack *t = &app->search_tracks[i];
-            const char *badge = (t->source == TRACK_SOURCE_LOCAL) ? "LOC" :
-                                (t->source == TRACK_SOURCE_YOUTUBE) ? "YT" :
-                                (t->source == TRACK_SOURCE_ARCHIVE) ? "NET" :
-                                (t->source == TRACK_SOURCE_AUTHOR) ? "AUTHOR" : "TRACK";
-            snprintf(app->ui.suggestions[i].title, NAGHME_MAX_STR, "[%s] %s — %s",
-                     badge, t->title, t->artist);
-            snprintf(app->ui.suggestions[i].artist, NAGHME_MAX_STR, "%s", t->artist);
-            snprintf(app->ui.suggestions[i].source_tag, sizeof(app->ui.suggestions[i].source_tag),
-                     "%s", badge);
-            app->ui.suggestions[i].duration_str[0] = '\0';
-        }
-        return;
+static void *bg_play_worker(void *param) {
+    BgPlayJob *job = (BgPlayJob *)param;
+    if (job) {
+        job->ok = providers_resolve_stream(
+            &job->track,
+            job->ffmpeg_cmd,
+            sizeof(job->ffmpeg_cmd),
+            job->direct_url,
+            sizeof(job->direct_url));
+        job->done = true;
     }
-
-    memset(&app->bg_job, 0, sizeof(app->bg_job));
-    app->bg_job.local_lib = app->local_lib;
-    snprintf(app->bg_job.query, sizeof(app->bg_job.query), "%s", app->ui.search_query);
-    app->bg_job.fallback_order = app->ui.fallback_order;
-    app->bg_job.limit = limit;
-    app->bg_job.done = false;
-    app->bg_inflight = true;
-
-#if defined(_WIN32)
-    HANDLE th = CreateThread(NULL, 0, bg_search_worker, &app->bg_job, 0, NULL);
-    if (th) {
-        CloseHandle(th);
-    } else {
-        bg_search_worker(&app->bg_job);
-    }
-#else
-    pthread_t th;
-    if (pthread_create(&th, NULL, bg_search_worker, &app->bg_job) == 0) {
-        pthread_detach(th);
-    } else {
-        bg_search_worker(&app->bg_job);
-    }
-#endif
+    return NULL;
 }
+#endif
 
 static const char *source_badge_str(TrackSourceType src) {
     switch (src) {
@@ -213,6 +240,48 @@ static void sync_suggestions_to_ui(NaghmeApp *app) {
                  "%s", source_badge_str(t->source));
         app->ui.suggestions[i].duration_str[0] = '\0';
     }
+}
+
+static void launch_bg_search_with_limit(NaghmeApp *app, int limit) {
+    if (!app || app->bg_inflight || !app->ui.search_query[0]) return;
+
+    const SearchCacheEntry *cached = find_cached_search(app, app->ui.search_query, limit);
+    if (cached && cached->count > 0) {
+        for (int i = 0; i < cached->count; ++i) {
+            app->search_tracks[i] = cached->results[i];
+        }
+        app->search_track_count = cached->count;
+        app->ui.selected_suggestion = 0;
+        app->ui.search_loading = false;
+        app->ui.search_results_ready = true;
+        sync_suggestions_to_ui(app);
+        return;
+    }
+
+    memset(&app->bg_job, 0, sizeof(app->bg_job));
+    app->bg_job.local_lib = app->local_lib;
+    snprintf(app->bg_job.query, sizeof(app->bg_job.query), "%s", app->ui.search_query);
+    app->bg_job.fallback_order = app->ui.fallback_order;
+    app->bg_job.limit = limit;
+    app->bg_job.done = false;
+    app->bg_inflight = true;
+    app->ui.search_loading = true;
+
+#if defined(_WIN32)
+    HANDLE th = CreateThread(NULL, 0, bg_search_worker, &app->bg_job, 0, NULL);
+    if (th) {
+        CloseHandle(th);
+    } else {
+        bg_search_worker(&app->bg_job);
+    }
+#else
+    pthread_t th;
+    if (pthread_create(&th, NULL, bg_search_worker, &app->bg_job) == 0) {
+        pthread_detach(th);
+    } else {
+        bg_search_worker(&app->bg_job);
+    }
+#endif
 }
 
 static void on_query_edited(NaghmeApp *app) {
@@ -300,6 +369,7 @@ static void save_preferences_config(const NaghmeApp *app) {
     fprintf(fp, "theme=%d\n", (int)app->ui.theme);
     fprintf(fp, "album_art=%d\n", app->ui.show_art_when_available ? 1 : 0);
     fprintf(fp, "fallback_order=%d\n", app->ui.fallback_order);
+    fprintf(fp, "live_recs=%d\n", app->ui.live_recommendations ? 1 : 0);
     fprintf(fp, "music_dir=%s\n", app->ui.music_dir);
     fclose(fp);
 }
@@ -325,6 +395,8 @@ static void load_preferences_config(NaghmeApp *app) {
             app->ui.show_art_when_available = (atoi(line + 10) != 0);
         } else if (strncmp(line, "fallback_order=", 15) == 0) {
             app->ui.fallback_order = (atoi(line + 15) == 1) ? 1 : 0;
+        } else if (strncmp(line, "live_recs=", 10) == 0) {
+            app->ui.live_recommendations = (atoi(line + 10) != 0);
         } else if (strncmp(line, "music_dir=", 10) == 0 && line[10]) {
             snprintf(app->ui.music_dir, sizeof(app->ui.music_dir), "%s", line + 10);
         }
@@ -351,69 +423,142 @@ static void rescan_local_library(NaghmeApp *app) {
 }
 
 static bool start_track(NaghmeApp *app, const NaghmeTrack *track) {
-    if (!app || !track) return false;
+    if (!app || !track || !app->audio) return false;
 
-    char target[2048] = {0};
-    bool is_pipe_cmd = false;
-    bool ok = false;
-
-    if (providers_prepare_playback(track, target, sizeof(target), &is_pipe_cmd) && app->audio) {
-        if (is_pipe_cmd) {
-            ok = audio_play_stream_cmd(app->audio, target, track->duration_sec);
-        } else {
-            ok = audio_play_file(app->audio, target);
-        }
-    }
-
-    if (ok) {
-        app->active_track = *track;
-        app->has_active_track = true;
-        snprintf(app->ui.now_playing.title, NAGHME_MAX_STR, "%s", track->title);
-        snprintf(app->ui.now_playing.artist, NAGHME_MAX_STR, "%s", track->artist);
-        snprintf(app->ui.now_playing.source_tag, sizeof(app->ui.now_playing.source_tag),
-                 "%s", source_badge_str(track->source));
-        app->ui.now_playing.is_playing = true;
-        app->ui.now_playing.progress = 0.0f;
-        app->ui.now_playing.elapsed_sec = 0;
-        app->ui.now_playing.duration_sec = audio_get_duration_sec(app->audio);
-        return true;
-    }
-
+    app->play_seq++;
+    app->play_resolving = false;
     app->active_track = *track;
     app->has_active_track = true;
+
     snprintf(app->ui.now_playing.title, NAGHME_MAX_STR, "%s", track->title);
     snprintf(app->ui.now_playing.artist, NAGHME_MAX_STR, "%s", track->artist);
-    snprintf(app->ui.now_playing.source_tag, sizeof(app->ui.now_playing.source_tag),
-             track->locator[0] ? "NEED BIN" : "SOON");
-    app->ui.now_playing.is_playing = false;
     app->ui.now_playing.progress = 0.0f;
     app->ui.now_playing.elapsed_sec = 0;
-    app->ui.now_playing.duration_sec = 0;
-    return false;
+    app->ui.now_playing.duration_sec = track->duration_sec;
+
+    // 1. local hard-drive file: immediate playback
+    if (track->source == TRACK_SOURCE_LOCAL && track->locator[0]) {
+        bool ok = audio_play_file(app->audio, track->locator);
+        snprintf(app->ui.now_playing.source_tag, sizeof(app->ui.now_playing.source_tag),
+                 ok ? "LOC" : "ERR");
+        app->ui.now_playing.is_playing = ok;
+        app->ui.now_playing.is_buffering = false;
+        if (ok) app->ui.now_playing.duration_sec = audio_get_duration_sec(app->audio);
+        return ok;
+    }
+
+    // 2. stream track with empty locator
+    if (!track->locator[0]) {
+        audio_stop(app->audio);
+        snprintf(app->ui.now_playing.source_tag, sizeof(app->ui.now_playing.source_tag), "SOON");
+        app->ui.now_playing.is_playing = false;
+        app->ui.now_playing.is_buffering = false;
+        return false;
+    }
+
+    // 3. check cached direct stream url first (instant start + seeking enabled!)
+    const UrlCacheEntry *cached_u = find_cached_url(app, track->locator);
+    if (cached_u) {
+        bool ok = audio_play_stream_url(app->audio, cached_u->ffmpeg_cmd,
+                                        cached_u->direct_url, 0, track->duration_sec);
+        snprintf(app->ui.now_playing.source_tag, sizeof(app->ui.now_playing.source_tag),
+                 ok ? source_badge_str(track->source) : "ERR");
+        app->ui.now_playing.is_playing = ok;
+        app->ui.now_playing.is_buffering = ok;
+        return ok;
+    }
+
+    // 4. resolve direct url in background thread so UI stays responsive
+    audio_stop(app->audio);
+    snprintf(app->ui.now_playing.source_tag, sizeof(app->ui.now_playing.source_tag),
+             "%s", source_badge_str(track->source));
+    app->ui.now_playing.is_playing = true;
+    app->ui.now_playing.is_buffering = true;
+
+    memset(&app->play_job, 0, sizeof(app->play_job));
+    app->play_job.track = *track;
+    app->play_job.seq = app->play_seq;
+    app->play_job.done = false;
+    app->play_resolving = true;
+
+#if defined(_WIN32)
+    HANDLE th = CreateThread(NULL, 0, bg_play_worker, &app->play_job, 0, NULL);
+    if (th) {
+        CloseHandle(th);
+    } else {
+        bg_play_worker(&app->play_job);
+    }
+#else
+    pthread_t th;
+    if (pthread_create(&th, NULL, bg_play_worker, &app->play_job) == 0) {
+        pthread_detach(th);
+    } else {
+        bg_play_worker(&app->play_job);
+    }
+#endif
+    return true;
+}
+
+static void poll_background_playback(NaghmeApp *app) {
+    if (!app || !app->play_resolving || !app->play_job.done) return;
+    app->play_resolving = false;
+
+    if (app->play_job.seq != app->play_seq) return;
+
+    if (app->play_job.ok) {
+        store_cached_url(app, app->play_job.track.locator,
+                         app->play_job.ffmpeg_cmd, app->play_job.direct_url);
+        bool ok = audio_play_stream_url(app->audio, app->play_job.ffmpeg_cmd,
+                                        app->play_job.direct_url, 0,
+                                        app->play_job.track.duration_sec);
+        if (!ok) {
+            app->ui.now_playing.is_playing = false;
+            app->ui.now_playing.is_buffering = false;
+            snprintf(app->ui.now_playing.source_tag, sizeof(app->ui.now_playing.source_tag), "ERR");
+        }
+    } else {
+        app->ui.now_playing.is_playing = false;
+        app->ui.now_playing.is_buffering = false;
+        snprintf(app->ui.now_playing.source_tag, sizeof(app->ui.now_playing.source_tag), "NEED BIN");
+    }
+}
+
+static void adjust_volume_with_hud(NaghmeApp *app, float delta) {
+    if (!app || !app->audio) return;
+    audio_set_volume(app->audio, audio_get_volume(app->audio) + delta);
+    app->ui.volume = audio_get_volume(app->audio);
+    app->ui.show_volume_hud = true;
+    app->volume_hud_until_ms = plat_now_ms() + 1500;
 }
 
 static void activate_preference_row(NaghmeApp *app, TuiRenderer *renderer, int row) {
     if (!app) return;
 
     if (row == 0) {
-        // row 0: color palette only
+        // row 0: color palette
         app->ui.theme = (app->ui.theme == THEME_OBSIDIAN_NEON_ROSE)
                             ? THEME_MIDNIGHT_ROSE
                             : THEME_OBSIDIAN_NEON_ROSE;
         save_preferences_config(app);
         if (renderer) tui_invalidate(renderer);
     } else if (row == 1) {
-        // row 1: album art visibility only
+        // row 1: album art visibility
         app->ui.show_art_when_available = !app->ui.show_art_when_available;
         save_preferences_config(app);
         if (renderer) tui_invalidate(renderer);
     } else if (row == 2) {
-        // row 2: source fallback order only
+        // row 2: source fallback order
         app->ui.fallback_order = (app->ui.fallback_order == 0) ? 1 : 0;
         save_preferences_config(app);
         on_query_edited(app);
     } else if (row == 3) {
-        // row 3: start inline editing of local music folder path
+        // row 3: live recommendations toggle (default Off)
+        app->ui.live_recommendations = !app->ui.live_recommendations;
+        save_preferences_config(app);
+        on_query_edited(app);
+        if (renderer) tui_invalidate(renderer);
+    } else if (row == 4) {
+        // row 4: start inline editing of local music folder path
         snprintf(app->edit_dir_backup, sizeof(app->edit_dir_backup), "%s", app->ui.music_dir);
         app->ui.editing_music_dir = true;
         if (renderer) tui_invalidate(renderer);
@@ -423,15 +568,32 @@ static void activate_preference_row(NaghmeApp *app, TuiRenderer *renderer, int r
 static void sync_audio_progress(NaghmeApp *app) {
     if (!app || !app->audio) return;
 
+    uint64_t now = plat_now_ms();
+    if (app->ui.show_volume_hud && now >= app->volume_hud_until_ms) {
+        app->ui.show_volume_hud = false;
+    }
+
+    if (app->ui.search_loading && now - app->last_spinner_ms >= 100) {
+        app->last_spinner_ms = now;
+        app->ui.spinner_frame = (app->ui.spinner_frame + 1) & 3;
+    }
+
+    if (app->play_resolving) {
+        app->ui.now_playing.is_buffering = true;
+        return;
+    }
+
     if (audio_is_loaded(app->audio)) {
         if (audio_stream_failed(app->audio)) {
             audio_stop(app->audio);
             app->ui.now_playing.is_playing = false;
+            app->ui.now_playing.is_buffering = false;
             snprintf(app->ui.now_playing.source_tag, sizeof(app->ui.now_playing.source_tag), "ERR");
             return;
         }
 
         app->ui.now_playing.is_playing = audio_is_playing(app->audio);
+        app->ui.now_playing.is_buffering = audio_is_buffering(app->audio);
         app->ui.now_playing.progress = audio_get_progress(app->audio);
         app->ui.now_playing.elapsed_sec = audio_get_elapsed_sec(app->audio);
         int dur = audio_get_duration_sec(app->audio);
@@ -470,12 +632,14 @@ int main(void) {
     app.ui.pref_selected = 0;
     app.ui.show_art_when_available = true;
     app.ui.fallback_order = 0;
+    app.ui.live_recommendations = false; // off by default: type & press Enter
 
     // default to system Music folder unless overridden in naghme.cfg via Preferences
     plat_get_default_music_dir(app.ui.music_dir, sizeof(app.ui.music_dir));
     load_preferences_config(&app);
 
     app.audio = audio_create();
+    app.ui.volume = app.audio ? audio_get_volume(app.audio) : 0.85f;
     app.local_lib = lib_create();
     app.author_track_count = providers_load_author_tracks(
         app.author_tracks, NAGHME_MAX_SUGGESTIONS);
@@ -524,11 +688,9 @@ int main(void) {
                     }
                 } else if (ev.code == KEY_ENTER) {
                     if (!app.ui.live_recommendations && !app.ui.search_results_ready && app.ui.search_query[0]) {
-                        // clear old/fallback list and run full search for the typed query
                         app.search_track_count = 0;
                         app.ui.suggestion_count = 0;
                         app.ui.selected_suggestion = 0;
-                        app.ui.search_loading = true;
                         app.debounce_pending = false;
                         launch_bg_search_with_limit(&app, FULL_SEARCH_LIMIT);
                         tui_invalidate(renderer);
@@ -542,13 +704,10 @@ int main(void) {
                         app.ui.view = VIEW_MAIN;
                         tui_invalidate(renderer);
                     }
-                } else if (ev.code == KEY_CHAR && (ev.ch == '\t' || ev.ch == '/')) {
-                    // expand from quick recommendations to full search list
+                } else if (ev.code == KEY_TAB || (ev.code == KEY_CHAR && ev.ch == '/')) {
                     if (app.ui.search_query[0]) {
                         app.debounce_pending = false;
-                        app.ui.search_loading = true;
                         launch_bg_search_with_limit(&app, FULL_SEARCH_LIMIT);
-                        sync_suggestions_to_ui(&app);
                     }
                 } else if (ev.code == KEY_BACKSPACE) {
                     size_t len = strlen(app.ui.search_query);
@@ -566,7 +725,7 @@ int main(void) {
                 }
             } else if (app.ui.view == VIEW_PREFERENCES) {
                 if (app.ui.editing_music_dir) {
-                    // inline path editing inside Preferences -> Music Folder
+                    // inline path editing inside Preferences -> Music Folder (row 4)
                     if (ev.code == KEY_ESC) {
                         snprintf(app.ui.music_dir, sizeof(app.ui.music_dir), "%s", app.edit_dir_backup);
                         app.ui.editing_music_dir = false;
@@ -595,10 +754,10 @@ int main(void) {
                     } else if (ev.code == KEY_UP || (ev.code == KEY_CHAR && ev.ch == 'k')) {
                         if (app.ui.pref_selected > 0) app.ui.pref_selected--;
                     } else if (ev.code == KEY_DOWN || (ev.code == KEY_CHAR && ev.ch == 'j')) {
-                        if (app.ui.pref_selected < 3) app.ui.pref_selected++;
+                        if (app.ui.pref_selected < 4) app.ui.pref_selected++;
                     } else if (ev.code == KEY_ENTER || (ev.code == KEY_CHAR && ev.ch == ' ')) {
                         activate_preference_row(&app, renderer, app.ui.pref_selected);
-                    } else if (ev.code == KEY_CHAR && ev.ch >= '1' && ev.ch <= '4') {
+                    } else if (ev.code == KEY_CHAR && ev.ch >= '1' && ev.ch <= '5') {
                         int idx = (int)(ev.ch - '1');
                         app.ui.pref_selected = idx;
                         activate_preference_row(&app, renderer, idx);
@@ -621,7 +780,7 @@ int main(void) {
                     tui_invalidate(renderer);
                 }
             } else {
-                // main view keybindings
+                // main view universal playback controls (local, yt, author)
                 if (ev.code == KEY_CHAR) {
                     if (ev.ch == 'q') {
                         running = false;
@@ -653,10 +812,14 @@ int main(void) {
                             app.ui.now_playing.is_playing = !app.ui.now_playing.is_playing;
                         }
                     } else if (ev.ch == '+' || ev.ch == '=') {
-                        if (app.audio) audio_set_volume(app.audio, audio_get_volume(app.audio) + 0.08f);
+                        adjust_volume_with_hud(&app, 0.05f);
                     } else if (ev.ch == '-' || ev.ch == '_') {
-                        if (app.audio) audio_set_volume(app.audio, audio_get_volume(app.audio) - 0.08f);
+                        adjust_volume_with_hud(&app, -0.05f);
                     }
+                } else if (ev.code == KEY_UP) {
+                    adjust_volume_with_hud(&app, 0.05f);
+                } else if (ev.code == KEY_DOWN) {
+                    adjust_volume_with_hud(&app, -0.05f);
                 } else if (ev.code == KEY_LEFT) {
                     if (app.audio && audio_is_loaded(app.audio)) {
                         audio_seek_delta_sec(app.audio, -5.0f);
@@ -676,6 +839,7 @@ int main(void) {
         }
 
         poll_background_search(&app);
+        poll_background_playback(&app);
         sync_audio_progress(&app);
         tui_render(renderer, &app.ui, cols, rows);
     }

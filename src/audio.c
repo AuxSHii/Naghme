@@ -308,6 +308,7 @@ bool audio_play_stream_cmd(AudioEngine *eng, const char *pipe_cmd, int expected_
     return start_stream_pipe(eng, pipe_cmd, 0, expected_duration_sec);
 }
 
+//stream music [yt-dlp / ffmpeg route] with url
 bool audio_play_stream_url(AudioEngine *eng, const char *ffmpeg_cmd,
                            const char *direct_url, int start_sec,
                            int expected_duration_sec) {
@@ -320,31 +321,40 @@ bool audio_play_stream_url(AudioEngine *eng, const char *ffmpeg_cmd,
     snprintf(eng->stream_ffmpeg_cmd, sizeof(eng->stream_ffmpeg_cmd), "%s", ffmpeg_cmd);
     snprintf(eng->stream_direct_url, sizeof(eng->stream_direct_url), "%s", direct_url);
 
-    char pipe_cmd[3072];
+    char pipe_cmd[3200];
     if (start_sec > 0) {
 #if defined(_WIN32)
         snprintf(pipe_cmd, sizeof(pipe_cmd),
-                 "\"%s -v quiet -ss %d -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 2 -i \"%s\" -f s16le -ac 2 -ar 44100 pipe:1 2>nul\"",
+                 "\"%s -v quiet -fflags nobuffer -flags low_delay -analyzeduration 500000 -probesize 32768 "
+                 "-ss %d -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 2 -i \"%s\" "
+                 "-f s16le -ac 2 -ar 44100 pipe:1 2>nul\"",
                  eng->stream_ffmpeg_cmd, start_sec, eng->stream_direct_url);
 #else
         snprintf(pipe_cmd, sizeof(pipe_cmd),
-                 "%s -v quiet -ss %d -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 2 -i \"%s\" -f s16le -ac 2 -ar 44100 pipe:1 2>/dev/null",
+                 "%s -v quiet -fflags nobuffer -flags low_delay -analyzeduration 500000 -probesize 32768 "
+                 "-ss %d -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 2 -i \"%s\" "
+                 "-f s16le -ac 2 -ar 44100 pipe:1 2>/dev/null",
                  eng->stream_ffmpeg_cmd, start_sec, eng->stream_direct_url);
 #endif
     } else {
 #if defined(_WIN32)
         snprintf(pipe_cmd, sizeof(pipe_cmd),
-                 "\"%s -v quiet -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 2 -i \"%s\" -f s16le -ac 2 -ar 44100 pipe:1 2>nul\"",
+                 "\"%s -v quiet -fflags nobuffer -flags low_delay -analyzeduration 500000 -probesize 32768 "
+                 "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 2 -i \"%s\" "
+                 "-f s16le -ac 2 -ar 44100 pipe:1 2>nul\"",
                  eng->stream_ffmpeg_cmd, eng->stream_direct_url);
 #else
         snprintf(pipe_cmd, sizeof(pipe_cmd),
-                 "%s -v quiet -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 2 -i \"%s\" -f s16le -ac 2 -ar 44100 pipe:1 2>/dev/null",
+                 "%s -v quiet -fflags nobuffer -flags low_delay -analyzeduration 500000 -probesize 32768 "
+                 "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 2 -i \"%s\" "
+                 "-f s16le -ac 2 -ar 44100 pipe:1 2>/dev/null",
                  eng->stream_ffmpeg_cmd, eng->stream_direct_url);
 #endif
     }
 
     return start_stream_pipe(eng, pipe_cmd, start_sec, expected_duration_sec);
 }
+
 
 void audio_toggle_pause(AudioEngine *eng) {
     if (!eng) return;

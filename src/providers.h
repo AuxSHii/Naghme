@@ -8,13 +8,13 @@
 extern "C" {
 #endif
 
-// instant local + author match (0 ms, never blocks)
+// instant local match (0 ms, never blocks)
 int providers_collect_instant(const NaghmeLibrary *local_lib,
                               const char *query,
                               NaghmeTrack *out_results,
                               int max_results);
 
-// combines local matches + yt-dlp results up to 'limit' (e.g. 3 for quick recs, 12 for full list)
+// combines local matches + yt-dlp results up to 'limit'
 int providers_collect_all_sources(const NaghmeLibrary *local_lib,
                                   const char *query,
                                   int fallback_order,
@@ -25,11 +25,12 @@ int providers_collect_all_sources(const NaghmeLibrary *local_lib,
 // curated author tracks for 'a'
 int providers_load_author_tracks(NaghmeTrack *out_tracks, int max_tracks);
 
-// builds either a local file path or a "yt-dlp -g ... | ffmpeg ..." pcm command
-bool providers_prepare_playback(const NaghmeTrack *track,
-                                char *out_target,
-                                int target_cap,
-                                bool *out_is_pipe_cmd);
+// resolves stream playback into (ffmpeg_cmd, direct_url) so audio engine can seek (-ss)
+bool providers_resolve_stream(const NaghmeTrack *track,
+                              char *out_ffmpeg_cmd,
+                              int ffmpeg_cap,
+                              char *out_direct_url,
+                              int url_cap);
 
 #ifdef __cplusplus
 }
