@@ -72,7 +72,9 @@ typedef struct {
 
     // preferences view state (palette, album art, source order, live recs, music folder)
     int pref_selected;
-    bool show_art_when_available;
+    int album_art_mode; // 0 = Off, 1 = Square, 2 = Circular
+    bool show_art_when_available; // kept in sync: album_art_mode != 0
+
     int fallback_order;
     bool live_recommendations;
     char music_dir[512];

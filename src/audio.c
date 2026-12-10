@@ -183,7 +183,7 @@ AudioEngine *audio_create(void) {
     AudioEngine *eng = (AudioEngine *)calloc(1, sizeof(AudioEngine));
     if (!eng) return NULL;
 
-    eng->volume = 0.85f;
+    eng->volume = 0.35f;
     eng->ring_cap = STREAM_RING_BYTES;
     eng->ring = (uint8_t *)malloc(eng->ring_cap);
     if (!eng->ring) {

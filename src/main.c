@@ -233,13 +233,14 @@ static void sync_suggestions_to_ui(NaghmeApp *app) {
 
     for (int i = 0; i < app->search_track_count && i < NAGHME_MAX_SUGGESTIONS; ++i) {
         const NaghmeTrack *t = &app->search_tracks[i];
-        snprintf(app->ui.suggestions[i].title, NAGHME_MAX_STR, "[%s] %s — %s",
-                 source_badge_str(t->source), t->title, t->artist);
+        snprintf(app->ui.suggestions[i].title, NAGHME_MAX_STR, "%s — %s",
+                 t->title, t->artist);
         snprintf(app->ui.suggestions[i].artist, NAGHME_MAX_STR, "%s", t->artist);
-        snprintf(app->ui.suggestions[i].source_tag, sizeof(app->ui.suggestions[i].source_tag),
-                 "%s", source_badge_str(t->source));
+        app->ui.suggestions[i].source_tag[0] = '\0';
         app->ui.suggestions[i].duration_str[0] = '\0';
+        app->ui.suggestions[i].pure_audio = providers_is_pure_audio(t);
     }
+
 }
 
 static void launch_bg_search_with_limit(NaghmeApp *app, int limit) {
@@ -358,7 +359,6 @@ static void get_config_path(char *out_path, size_t cap) {
     snprintf(out_path, cap, "%s/naghme.cfg", exe_dir);
 #endif
 }
-
 static void save_preferences_config(const NaghmeApp *app) {
     if (!app) return;
     char cfg_path[NAGHME_PATH_MAX];
@@ -366,8 +366,13 @@ static void save_preferences_config(const NaghmeApp *app) {
 
     FILE *fp = fopen(cfg_path, "w");
     if (!fp) return;
+    int art_mode = app->ui.album_art_mode;
+    if (art_mode < 0 || art_mode > 2) {
+        art_mode = app->ui.show_art_when_available ? 1 : 0;
+    }
     fprintf(fp, "theme=%d\n", (int)app->ui.theme);
-    fprintf(fp, "album_art=%d\n", app->ui.show_art_when_available ? 1 : 0);
+    fprintf(fp, "album_art_mode=%d\n", art_mode);
+    fprintf(fp, "album_art=%d\n", art_mode != 0 ? 1 : 0);
     fprintf(fp, "fallback_order=%d\n", app->ui.fallback_order);
     fprintf(fp, "live_recs=%d\n", app->ui.live_recommendations ? 1 : 0);
     fprintf(fp, "music_dir=%s\n", app->ui.music_dir);
@@ -391,8 +396,19 @@ static void load_preferences_config(NaghmeApp *app) {
         if (strncmp(line, "theme=", 6) == 0) {
             int t = atoi(line + 6);
             app->ui.theme = (t == 1) ? THEME_MIDNIGHT_ROSE : THEME_OBSIDIAN_NEON_ROSE;
+        } else if (strncmp(line, "album_art_mode=", 15) == 0) {
+            int m = atoi(line + 15);
+            if (m < 0 || m > 2) m = 1;
+            app->ui.album_art_mode = m;
+            app->ui.show_art_when_available = (m != 0);
         } else if (strncmp(line, "album_art=", 10) == 0) {
-            app->ui.show_art_when_available = (atoi(line + 10) != 0);
+            bool on = (atoi(line + 10) != 0);
+            app->ui.show_art_when_available = on;
+            if (!on) {
+                app->ui.album_art_mode = 0;
+            } else if (app->ui.album_art_mode == 0) {
+                app->ui.album_art_mode = 1;
+            }
         } else if (strncmp(line, "fallback_order=", 15) == 0) {
             app->ui.fallback_order = (atoi(line + 15) == 1) ? 1 : 0;
         } else if (strncmp(line, "live_recs=", 10) == 0) {
@@ -403,6 +419,45 @@ static void load_preferences_config(NaghmeApp *app) {
     }
     fclose(fp);
 }
+
+static void activate_preference_row(NaghmeApp *app, TuiRenderer *renderer, int row) {
+    if (!app) return;
+
+    if (row == 0) {
+        // row 0: color palette
+        app->ui.theme = (app->ui.theme == THEME_OBSIDIAN_NEON_ROSE)
+                            ? THEME_MIDNIGHT_ROSE
+                            : THEME_OBSIDIAN_NEON_ROSE;
+        save_preferences_config(app);
+        if (renderer) tui_invalidate(renderer);
+    } else if (row == 1) {
+        // row 1: album art mode (0 = Off, 1 = Square, 2 = Circular)
+        int cur = app->ui.album_art_mode;
+        if (cur == 0 && app->ui.show_art_when_available) cur = 1;
+        app->ui.album_art_mode = (cur + 1) % 3;
+        app->ui.show_art_when_available = (app->ui.album_art_mode != 0);
+        save_preferences_config(app);
+        if (renderer) tui_invalidate(renderer);
+    } else if (row == 2) {
+        // row 2: source fallback order
+        app->ui.fallback_order = (app->ui.fallback_order == 0) ? 1 : 0;
+        save_preferences_config(app);
+        on_query_edited(app);
+    } else if (row == 3) {
+        // row 3: live recommendations toggle (default Off)
+        app->ui.live_recommendations = !app->ui.live_recommendations;
+        save_preferences_config(app);
+        on_query_edited(app);
+        if (renderer) tui_invalidate(renderer);
+    } else if (row == 4) {
+        // row 4: start inline editing of local music folder path
+        snprintf(app->edit_dir_backup, sizeof(app->edit_dir_backup), "%s", app->ui.music_dir);
+        app->ui.editing_music_dir = true;
+        if (renderer) tui_invalidate(renderer);
+    }
+}
+
+
 
 static void rescan_local_library(NaghmeApp *app) {
     if (!app || !app->local_lib) return;
@@ -432,15 +487,24 @@ static bool start_track(NaghmeApp *app, const NaghmeTrack *track) {
 
     snprintf(app->ui.now_playing.title, NAGHME_MAX_STR, "%s", track->title);
     snprintf(app->ui.now_playing.artist, NAGHME_MAX_STR, "%s", track->artist);
+    app->ui.now_playing.source_tag[0] = '\0';
     app->ui.now_playing.progress = 0.0f;
     app->ui.now_playing.elapsed_sec = 0;
     app->ui.now_playing.duration_sec = track->duration_sec;
 
+    // reset and load album/song cover art if enabled in Preferences
+    app->ui.album_art.has_art = false;
+    app->ui.album_art.rows = 0;
+    if (app->ui.show_art_when_available) {
+        providers_load_cover_art(track, &app->ui.album_art, 28, 12);
+    }
+
     // 1. local hard-drive file: immediate playback
     if (track->source == TRACK_SOURCE_LOCAL && track->locator[0]) {
         bool ok = audio_play_file(app->audio, track->locator);
-        snprintf(app->ui.now_playing.source_tag, sizeof(app->ui.now_playing.source_tag),
-                 ok ? "LOC" : "ERR");
+        if (!ok) {
+            snprintf(app->ui.now_playing.source_tag, sizeof(app->ui.now_playing.source_tag), "ERR");
+        }
         app->ui.now_playing.is_playing = ok;
         app->ui.now_playing.is_buffering = false;
         if (ok) app->ui.now_playing.duration_sec = audio_get_duration_sec(app->audio);
@@ -461,8 +525,9 @@ static bool start_track(NaghmeApp *app, const NaghmeTrack *track) {
     if (cached_u) {
         bool ok = audio_play_stream_url(app->audio, cached_u->ffmpeg_cmd,
                                         cached_u->direct_url, 0, track->duration_sec);
-        snprintf(app->ui.now_playing.source_tag, sizeof(app->ui.now_playing.source_tag),
-                 ok ? source_badge_str(track->source) : "ERR");
+        if (!ok) {
+            snprintf(app->ui.now_playing.source_tag, sizeof(app->ui.now_playing.source_tag), "ERR");
+        }
         app->ui.now_playing.is_playing = ok;
         app->ui.now_playing.is_buffering = ok;
         return ok;
@@ -470,8 +535,6 @@ static bool start_track(NaghmeApp *app, const NaghmeTrack *track) {
 
     // 4. resolve direct url in background thread so UI stays responsive
     audio_stop(app->audio);
-    snprintf(app->ui.now_playing.source_tag, sizeof(app->ui.now_playing.source_tag),
-             "%s", source_badge_str(track->source));
     app->ui.now_playing.is_playing = true;
     app->ui.now_playing.is_buffering = true;
 
@@ -531,40 +594,6 @@ static void adjust_volume_with_hud(NaghmeApp *app, float delta) {
     app->volume_hud_until_ms = plat_now_ms() + 1500;
 }
 
-static void activate_preference_row(NaghmeApp *app, TuiRenderer *renderer, int row) {
-    if (!app) return;
-
-    if (row == 0) {
-        // row 0: color palette
-        app->ui.theme = (app->ui.theme == THEME_OBSIDIAN_NEON_ROSE)
-                            ? THEME_MIDNIGHT_ROSE
-                            : THEME_OBSIDIAN_NEON_ROSE;
-        save_preferences_config(app);
-        if (renderer) tui_invalidate(renderer);
-    } else if (row == 1) {
-        // row 1: album art visibility
-        app->ui.show_art_when_available = !app->ui.show_art_when_available;
-        save_preferences_config(app);
-        if (renderer) tui_invalidate(renderer);
-    } else if (row == 2) {
-        // row 2: source fallback order
-        app->ui.fallback_order = (app->ui.fallback_order == 0) ? 1 : 0;
-        save_preferences_config(app);
-        on_query_edited(app);
-    } else if (row == 3) {
-        // row 3: live recommendations toggle (default Off)
-        app->ui.live_recommendations = !app->ui.live_recommendations;
-        save_preferences_config(app);
-        on_query_edited(app);
-        if (renderer) tui_invalidate(renderer);
-    } else if (row == 4) {
-        // row 4: start inline editing of local music folder path
-        snprintf(app->edit_dir_backup, sizeof(app->edit_dir_backup), "%s", app->ui.music_dir);
-        app->ui.editing_music_dir = true;
-        if (renderer) tui_invalidate(renderer);
-    }
-}
-
 static void sync_audio_progress(NaghmeApp *app) {
     if (!app || !app->audio) return;
 
@@ -612,6 +641,8 @@ static void sync_audio_progress(NaghmeApp *app) {
     }
 }
 
+//main fxn
+
 int main(void) {
     if (!plat_term_init()) {
         fprintf(stderr, "failed to initialize terminal.\n");
@@ -630,6 +661,7 @@ int main(void) {
     app.ui.theme = DEFAULT_THEME;
     app.ui.view = VIEW_MAIN;
     app.ui.pref_selected = 0;
+    app.ui.album_art_mode = 1; // 0 = Off, 1 = Square, 2 = Circular
     app.ui.show_art_when_available = true;
     app.ui.fallback_order = 0;
     app.ui.live_recommendations = false; // off by default: type & press Enter
@@ -637,9 +669,13 @@ int main(void) {
     // default to system Music folder unless overridden in naghme.cfg via Preferences
     plat_get_default_music_dir(app.ui.music_dir, sizeof(app.ui.music_dir));
     load_preferences_config(&app);
+    if (app.ui.album_art_mode < 0 || app.ui.album_art_mode > 2) {
+        app.ui.album_art_mode = app.ui.show_art_when_available ? 1 : 0;
+    }
+    app.ui.show_art_when_available = (app.ui.album_art_mode != 0);
 
     app.audio = audio_create();
-    app.ui.volume = app.audio ? audio_get_volume(app.audio) : 0.85f;
+    app.ui.volume = app.audio ? audio_get_volume(app.audio) : 0.35f;
     app.local_lib = lib_create();
     app.author_track_count = providers_load_author_tracks(
         app.author_tracks, NAGHME_MAX_SUGGESTIONS);
@@ -709,6 +745,7 @@ int main(void) {
                         app.debounce_pending = false;
                         launch_bg_search_with_limit(&app, FULL_SEARCH_LIMIT);
                     }
+
                 } else if (ev.code == KEY_BACKSPACE) {
                     size_t len = strlen(app.ui.search_query);
                     if (len > 0) {
@@ -781,6 +818,7 @@ int main(void) {
                 }
             } else {
                 // main view universal playback controls (local, yt, author)
+
                 if (ev.code == KEY_CHAR) {
                     if (ev.ch == 'q') {
                         running = false;
@@ -812,14 +850,14 @@ int main(void) {
                             app.ui.now_playing.is_playing = !app.ui.now_playing.is_playing;
                         }
                     } else if (ev.ch == '+' || ev.ch == '=') {
-                        adjust_volume_with_hud(&app, 0.05f);
+                        adjust_volume_with_hud(&app, 0.02f);
                     } else if (ev.ch == '-' || ev.ch == '_') {
-                        adjust_volume_with_hud(&app, -0.05f);
+                        adjust_volume_with_hud(&app, -0.02f);
                     }
                 } else if (ev.code == KEY_UP) {
-                    adjust_volume_with_hud(&app, 0.05f);
+                    adjust_volume_with_hud(&app, 0.02f);
                 } else if (ev.code == KEY_DOWN) {
-                    adjust_volume_with_hud(&app, -0.05f);
+                    adjust_volume_with_hud(&app, -0.02f);
                 } else if (ev.code == KEY_LEFT) {
                     if (app.audio && audio_is_loaded(app.audio)) {
                         audio_seek_delta_sec(app.audio, -5.0f);
