@@ -30,7 +30,7 @@ static void sanitize_line(char *s) {
         }
     }
 }
-
+/*
 static bool extract_json_str(const char *json, const char *key,
                              char *out_val, size_t out_cap) {
     if (!json || !key || !out_val || out_cap == 0) return false;
@@ -76,7 +76,7 @@ static int extract_json_int(const char *json, const char *key) {
     while (*p && (*p == ' ' || *p == '\t' || *p == ':')) p++;
     return atoi(p);
 }
-
+*/
 static bool already_present(const NaghmeTrack *list, int count,
                             const char *title, const char *locator) {
     for (int i = 0; i < count; ++i) {
@@ -246,7 +246,6 @@ int providers_collect_all_sources(const NaghmeLibrary *local_lib,
     }
     return count;
 }
-
 bool providers_resolve_stream(const NaghmeTrack *track,
                               char *out_ffmpeg_cmd,
                               int ffmpeg_cap,
@@ -267,7 +266,6 @@ bool providers_resolve_stream(const NaghmeTrack *track,
 
     snprintf(out_ffmpeg_cmd, (size_t)ffmpeg_cap, "%s", g_ffmpeg_cmd);
 
-    // if it needs yt-dlp resolution (youtube watch url or non-direct media url)
     bool is_yt = (strstr(track->locator, "youtube.com/") != NULL ||
                   strstr(track->locator, "youtu.be/") != NULL ||
                   track->source == TRACK_SOURCE_YOUTUBE);
@@ -278,14 +276,12 @@ bool providers_resolve_stream(const NaghmeTrack *track,
         char direct_url[2048] = {0};
 #if defined(_WIN32)
         snprintf(url_cmd, sizeof(url_cmd),
-                 "\"%s --no-config --no-check-certificates --no-warnings --no-playlist "
-                 "--extractor-args \"youtube:skip=dash,hls\" "
-                 "-f \"bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best\" -g \"%s\" 2>nul\"",
+                 "%s --no-config --no-check-certificates --no-warnings --no-playlist "
+                 "-f \"bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best\" -g \"%s\" 2>nul",
                  g_ytdlp_cmd, track->locator);
 #else
         snprintf(url_cmd, sizeof(url_cmd),
                  "%s --no-config --no-check-certificates --no-warnings --no-playlist "
-                 "--extractor-args \"youtube:skip=dash,hls\" "
                  "-f \"bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best\" -g \"%s\" 2>/dev/null",
                  g_ytdlp_cmd, track->locator);
 #endif
@@ -310,8 +306,41 @@ bool providers_resolve_stream(const NaghmeTrack *track,
 
     return false;
 }
+/*
+static bool run_ffmpeg_rgb_cover(const char *ffmpeg_cmd, const char *input_src,
+                                 int px_w, int px_h, uint8_t *rgb, size_t raw_bytes) {
+    if (!ffmpeg_cmd || !ffmpeg_cmd[0] || !input_src || !input_src[0] || !rgb || raw_bytes == 0) {
+        return false;
+    }
 
+    char cmd[3072];
+#if defined(_WIN32)
+    snprintf(cmd, sizeof(cmd),
+             "%s -v error -i \"%s\" -an -frames:v 1 "
+             "-vf \"setsar=1:1,crop=min(iw\\,ih):min(iw\\,ih),scale=%d:%d\" "
+             "-f rawvideo -pix_fmt rgb24 pipe:1 2>nul",
+             ffmpeg_cmd, input_src, px_w, px_h);
+#else
+    snprintf(cmd, sizeof(cmd),
+             "%s -v error -i \"%s\" -an -frames:v 1 "
+             "-vf \"setsar=1:1,crop=min(iw\\,ih):min(iw\\,ih),scale=%d:%d\" "
+             "-f rawvideo -pix_fmt rgb24 pipe:1 2>/dev/null",
+             ffmpeg_cmd, input_src, px_w, px_h);
+#endif
 
+    FILE *fp = plat_popen_read_bin(cmd);
+    if (!fp) return false;
+
+    size_t got = 0;
+    while (got < raw_bytes) {
+        size_t n = fread(rgb + got, 1, raw_bytes - got, fp);
+        if (n == 0) break;
+        got += n;
+    }
+    plat_pclose_bin(fp);
+    return (got == raw_bytes);
+}
+*/
 
 
 
@@ -419,7 +448,7 @@ int providers_load_author_tracks(NaghmeTrack *out_tracks, int max_tracks) {
     }
     return total;
 }
-
+/*
 static bool extract_yt_video_id(const char *url, char *out_id, size_t cap) {
     if (!url || !out_id || cap == 0) return false;
     out_id[0] = '\0';
@@ -449,40 +478,9 @@ static bool extract_yt_video_id(const char *url, char *out_id, size_t cap) {
     }
     return false;
 }
-static bool run_ffmpeg_rgb_cover(const char *ffmpeg_cmd, const char *input_src,
-                                 int px_w, int px_h, uint8_t *rgb, size_t raw_bytes) {
-    if (!ffmpeg_cmd || !ffmpeg_cmd[0] || !input_src || !input_src[0] || !rgb || raw_bytes == 0) {
-        return false;
-    }
+*/
 
-    char cmd[3072];
-#if defined(_WIN32)
-    snprintf(cmd, sizeof(cmd),
-             "%s -v quiet -i \"%s\" -an -frames:v 1 "
-             "-vf \"setsar=1:1,crop=min(iw\\,ih):min(iw\\,ih),scale=%d:%d\" "
-             "-f rawvideo -pix_fmt rgb24 pipe:1 2>nul",
-             ffmpeg_cmd, input_src, px_w, px_h);
-#else
-    snprintf(cmd, sizeof(cmd),
-             "%s -v quiet -i \"%s\" -an -frames:v 1 "
-             "-vf \"setsar=1:1,crop=min(iw\\,ih):min(iw\\,ih),scale=%d:%d\" "
-             "-f rawvideo -pix_fmt rgb24 pipe:1 2>/dev/null",
-             ffmpeg_cmd, input_src, px_w, px_h);
-#endif
-
-    FILE *fp = plat_popen_read_bin(cmd);
-    if (!fp) return false;
-
-    size_t got = 0;
-    while (got < raw_bytes) {
-        size_t n = fread(rgb + got, 1, raw_bytes - got, fp);
-        if (n == 0) break;
-        got += n;
-    }
-    plat_pclose_bin(fp);
-    return (got == raw_bytes);
-}
-
+/*
 bool providers_load_cover_art(const NaghmeTrack *track, NaghmeAlbumArt *out_art,
                               int max_cols, int max_rows) {
     if (!track || !out_art) return false;
@@ -545,4 +543,24 @@ bool providers_load_cover_art(const NaghmeTrack *track, NaghmeAlbumArt *out_art,
     out_art->has_art = true;
     free(rgb);
     return true;
+}
+*/
+
+/*
+bool providers_load_cover_art(const NaghmeTrack *track, NaghmeAlbumArt *out_art,
+                              int max_cols, int max_rows) {
+    ... old code ...
+}
+*/
+
+//just return false for cover w/o  tui {i am keeping rn}
+bool providers_load_cover_art(const NaghmeTrack *track, NaghmeAlbumArt *out_art,
+                              int max_cols, int max_rows) {
+    (void)track;
+    (void)max_cols;
+    (void)max_rows;
+    if (out_art) {
+        memset(out_art, 0, sizeof(*out_art));
+    }
+    return false;
 }

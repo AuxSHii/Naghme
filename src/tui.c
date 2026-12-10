@@ -390,7 +390,7 @@ static void draw_player_bar(TuiRenderer *r, const ThemePalette *pal,
     }
 }
 
-
+/*
 static void draw_center_album_art(TuiRenderer *r, const ThemePalette *pal,
                                    const NaghmeAlbumArt *art, int art_mode,
                                    int frame_x, int frame_w,
@@ -456,7 +456,7 @@ static void draw_center_album_art(TuiRenderer *r, const ThemePalette *pal,
         }
     }
 }
-
+*/
 
 static void draw_search_view(TuiRenderer *r, const ThemePalette *pal,
                              const NaghmeUiState *state,
@@ -542,8 +542,8 @@ static void draw_preferences_view(TuiRenderer *r, const ThemePalette *pal,
     const char *theme_name = (state->theme == THEME_OBSIDIAN_NEON_ROSE)
                            ? "Obsidian Neon Rose (#000000)"
                            : "Midnight Rose (#0F1021)";
-    const char *art_pref = (state->album_art_mode == 2) ? "Circular" :
-                           (state->album_art_mode == 1) ? "Square" : "Off";
+/*  const char *art_pref = (state->album_art_mode == 2) ? "Circular" :
+                           (state->album_art_mode == 1) ? "Square" : "Off";  */
 
     const char *fb_pref = (state->fallback_order == 0)
                         ? "Local -> YouTube -> Archive"
@@ -554,7 +554,7 @@ static void draw_preferences_view(TuiRenderer *r, const ThemePalette *pal,
 
     char rows[5][640];
     snprintf(rows[0], sizeof(rows[0]), "Color Palette : %s", theme_name);
-    snprintf(rows[1], sizeof(rows[1]), "Album Art     : %s", art_pref);
+//  snprintf(rows[1], sizeof(rows[1]), "Album Art     : %s", art_pref);
     snprintf(rows[2], sizeof(rows[2]), "Source Order  : %s", fb_pref);
     snprintf(rows[3], sizeof(rows[3]), "Live Recs     : %s", rec_pref);
 
@@ -688,8 +688,7 @@ void tui_render(TuiRenderer *r, const NaghmeUiState *state, int cols, int rows) 
 
     int header_end_y = draw_naghme_header(r, pal, fx, fw, fy + 2);
     int player_bottom_y = fy + fh - 3;
-
-    if (state->view == VIEW_SEARCH) {
+if (state->view == VIEW_SEARCH) {
         draw_search_view(r, pal, state, fx, fw, header_end_y, player_bottom_y);
     } else if (state->view == VIEW_PREFERENCES) {
         draw_preferences_view(r, pal, state, fx, fw, header_end_y);
@@ -697,6 +696,7 @@ void tui_render(TuiRenderer *r, const NaghmeUiState *state, int cols, int rows) 
         draw_author_view(r, pal, fx, fw, header_end_y);
     } else {
         draw_volume_hud(r, pal, state, fx, fw, header_end_y + 1);
+        /*
         int art_mode = state->album_art_mode;
         if (art_mode == 0 && state->show_art_when_available) {
             art_mode = 1;
@@ -705,8 +705,10 @@ void tui_render(TuiRenderer *r, const NaghmeUiState *state, int cols, int rows) 
             draw_center_album_art(r, pal, &state->album_art, art_mode,
                                   fx, fw, header_end_y + 4, player_bottom_y - 4);
         }
+        */
         draw_player_bar(r, pal, &state->now_playing, fx, fw, player_bottom_y);
     }
 
     flush_diff(r, pal->bg);
 }
+

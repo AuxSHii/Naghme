@@ -213,7 +213,7 @@ static void *bg_play_worker(void *param) {
     return NULL;
 }
 #endif
-
+/*
 static const char *source_badge_str(TrackSourceType src) {
     switch (src) {
         case TRACK_SOURCE_LOCAL:   return "LOC";
@@ -223,6 +223,7 @@ static const char *source_badge_str(TrackSourceType src) {
         default:                   return "TRACK";
     }
 }
+*/
 
 static void sync_suggestions_to_ui(NaghmeApp *app) {
     if (!app) return;
@@ -430,7 +431,7 @@ static void activate_preference_row(NaghmeApp *app, TuiRenderer *renderer, int r
                             : THEME_OBSIDIAN_NEON_ROSE;
         save_preferences_config(app);
         if (renderer) tui_invalidate(renderer);
-    } else if (row == 1) {
+    } /* else if (row == 1) {
         // row 1: album art mode (0 = Off, 1 = Square, 2 = Circular)
         int cur = app->ui.album_art_mode;
         if (cur == 0 && app->ui.show_art_when_available) cur = 1;
@@ -438,7 +439,7 @@ static void activate_preference_row(NaghmeApp *app, TuiRenderer *renderer, int r
         app->ui.show_art_when_available = (app->ui.album_art_mode != 0);
         save_preferences_config(app);
         if (renderer) tui_invalidate(renderer);
-    } else if (row == 2) {
+    }*/ else if (row == 2) {
         // row 2: source fallback order
         app->ui.fallback_order = (app->ui.fallback_order == 0) ? 1 : 0;
         save_preferences_config(app);
@@ -492,19 +493,20 @@ static bool start_track(NaghmeApp *app, const NaghmeTrack *track) {
     app->ui.now_playing.elapsed_sec = 0;
     app->ui.now_playing.duration_sec = track->duration_sec;
 
+     /* 
     // reset and load album/song cover art if enabled in Preferences
     app->ui.album_art.has_art = false;
     app->ui.album_art.rows = 0;
-    if (app->ui.show_art_when_available) {
-        providers_load_cover_art(track, &app->ui.album_art, 28, 12);
+    bool art_enabled = (app->ui.album_art_mode != 0) ||
+                       (app->ui.album_art_mode == 0 && app->ui.show_art_when_available);
+    if (art_enabled) {
+        providers_load_cover_art(track, &app->ui.album_art, 20, 8);
     }
+    */
 
     // 1. local hard-drive file: immediate playback
     if (track->source == TRACK_SOURCE_LOCAL && track->locator[0]) {
         bool ok = audio_play_file(app->audio, track->locator);
-        if (!ok) {
-            snprintf(app->ui.now_playing.source_tag, sizeof(app->ui.now_playing.source_tag), "ERR");
-        }
         app->ui.now_playing.is_playing = ok;
         app->ui.now_playing.is_buffering = false;
         if (ok) app->ui.now_playing.duration_sec = audio_get_duration_sec(app->audio);
@@ -525,9 +527,6 @@ static bool start_track(NaghmeApp *app, const NaghmeTrack *track) {
     if (cached_u) {
         bool ok = audio_play_stream_url(app->audio, cached_u->ffmpeg_cmd,
                                         cached_u->direct_url, 0, track->duration_sec);
-        if (!ok) {
-            snprintf(app->ui.now_playing.source_tag, sizeof(app->ui.now_playing.source_tag), "ERR");
-        }
         app->ui.now_playing.is_playing = ok;
         app->ui.now_playing.is_buffering = ok;
         return ok;
@@ -561,6 +560,8 @@ static bool start_track(NaghmeApp *app, const NaghmeTrack *track) {
 #endif
     return true;
 }
+
+
 
 static void poll_background_playback(NaghmeApp *app) {
     if (!app || !app->play_resolving || !app->play_job.done) return;
