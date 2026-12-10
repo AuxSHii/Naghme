@@ -6,18 +6,16 @@ i coded it because i got tired of keeping a browser tab open or running heavy GU
 
 ---
 
-## see
+## naghme tui :
 
 ### Main / Now Playing
-
-
+<img width="633" height="520" alt="playin_song" src="https://github.com/user-attachments/assets/e7ff0dc5-cca8-4782-8b4a-63ed217afc29" />
 ### Search
-
-
+<img width="630" height="515" alt="searching" src="https://github.com/user-attachments/assets/9cc3127e-160a-4fd2-8de3-b4ef9531f05f" />
 ### Preferences
-
+<img width="636" height="519" alt="preff" src="https://github.com/user-attachments/assets/dc73872b-9ca0-4021-8e87-aa0f8293366d" />
 ### Memory Usage
-
+<img width="847" height="139" alt="stats" src="https://github.com/user-attachments/assets/bf023e53-2af5-4dce-8fac-9a08b4cb5b80" />
 
 ---
 
